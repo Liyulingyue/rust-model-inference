@@ -146,7 +146,7 @@ chunk 按绝对行号覆盖，失败后重试不会复用未提交的池。等�
    零件大部分已经有了（HC、路由专家、recurrent 层的设备 kernel、Qwen3.5 的整层设备 forward），
    缺的是 QSA 稀疏注意力的数学、Qwen4 的 recurrent 层接线、跨层的 command buffer，
    以及 PLE 那一层在 host 上。步骤与验证见[整层上设备](../../tools/oracle/qwen4/vulkan-whole-layer.md)。
-10. **Qwen4-35B 的线程曲线（第三台机器）**：aarch64 20 核、NVIDIA GB10 统一内存，
+10. **Qwen4-35B 的线程曲线（第三台机器）**：aarch64 20 核、NVIDIA 共享内存机器，
     `--compute cpu`、同一提示 32 token：
 
     | 线程 | 8（默认） | 10 | 16 |

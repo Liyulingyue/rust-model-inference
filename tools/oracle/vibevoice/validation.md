@@ -1,6 +1,6 @@
 # VibeVoice ASR validation
 
-主机：aarch64 + NVIDIA GB10 统一内存（121 GB，20 核），Linux；Rust `--profile release-fast`
+主机：aarch64 + NVIDIA 共享内存机器（121 GB，20 核），Linux；Rust `--profile release-fast`
 （推理二进制为 `--profile release`）。
 日期：2026-12-11。本轮把 MODEL_LIST 里的「待核验」跑成了实测：转换、语音前端对拍、
 Qwen2 decoder 对拍、端到端 CLI、与**官方 PyTorch 实现**的逐块转写对照、以及 WER。

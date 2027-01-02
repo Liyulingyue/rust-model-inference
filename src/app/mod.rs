@@ -2,6 +2,7 @@ pub mod ace_music;
 pub(crate) mod asr;
 pub mod audio;
 pub mod audio_chat;
+pub mod audio_video;
 pub mod cli;
 pub mod decision;
 pub(crate) mod diffusion;

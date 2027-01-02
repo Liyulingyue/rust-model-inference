@@ -745,7 +745,7 @@
         "decode_tokens_per_s": 0.9,
         "threads": null
       },
-      "upstream_pytorch_gpu_gb10_bfloat16": {
+      "upstream_pytorch_gpu_shared_memory_bfloat16": {
         "load_s": 388.4,
         "prefill_19_tokens_s": 2.75,
         "decode_tokens_per_s": 4.71
@@ -755,7 +755,7 @@
         "decode_tokens_per_s": 15.2,
         "end_to_end_tok_s": 10.2
       },
-      "engine_vulkan_gb10_q8_0": {
+      "engine_vulkan_shared_memory_q8_0": {
         "prefill_21_tokens_s": 0.632,
         "decode_tokens_per_s": 3.8,
         "end_to_end_tok_s": 3.6

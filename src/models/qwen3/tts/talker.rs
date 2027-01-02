@@ -41,9 +41,36 @@ use crate::ops::{
 
 const SEMANTIC_CODEBOOK_SIZE: usize = 2048;
 
+/// Scale the F16 accumulator in place.
+///
+/// The NEON form multiplies in half precision (`vmulq_f16`, FEAT_ASIMDHP), so
+/// it needs a CPU that has it: ARMv8.0 -- a Kirin 970, for one -- does not,
+/// and entering that kernel there is a SIGILL. The dispatch is therefore a
+/// **runtime** check of the hardware, not of the architecture.
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn scale_f16_inplace(values: &mut [u16], scale: f32) {
+    if crate::ops::capability::has_fp16_simd() {
+        unsafe { scale_f16_inplace_neon(values, scale) };
+        return;
+    }
+    scale_f16_inplace_scalar(values, scale);
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+pub(crate) fn scale_f16_inplace(values: &mut [u16], scale: f32) {
+    scale_f16_inplace_scalar(values, scale);
+}
+
+/// The scalar reference: F16 in, F32 arithmetic, F16 out.
+pub(crate) fn scale_f16_inplace_scalar(values: &mut [u16], scale: f32) {
+    for value in values {
+        *value = f32_to_f16(f16_to_f32(*value) * scale);
+    }
+}
+
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon,fp16")]
-pub(crate) unsafe fn scale_f16_inplace(values: &mut [u16], scale: f32) {
+unsafe fn scale_f16_inplace_neon(values: &mut [u16], scale: f32) {
     use std::arch::aarch64::*;
 
     let scale: float16x8_t = std::mem::transmute(vdupq_n_u16(f32_to_f16(scale)));
@@ -56,9 +83,34 @@ pub(crate) unsafe fn scale_f16_inplace(values: &mut [u16], scale: f32) {
     }
 }
 
+/// Add `values * scale` into the F16 accumulator.
+///
+/// Same shape as [`scale_f16_inplace`]: `vfmaq_f16` is FEAT_ASIMDHP, so the
+/// NEON form runs only where the hardware has it.
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn mad_f16_inplace(output: &mut [u16], values: &[u16], scale: f32) {
+    if crate::ops::capability::has_fp16_simd() {
+        unsafe { mad_f16_inplace_neon(output, values, scale) };
+        return;
+    }
+    mad_f16_inplace_scalar(output, values, scale);
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+pub(crate) fn mad_f16_inplace(output: &mut [u16], values: &[u16], scale: f32) {
+    mad_f16_inplace_scalar(output, values, scale);
+}
+
+/// The scalar reference: F16 in, F32 arithmetic, F16 out.
+pub(crate) fn mad_f16_inplace_scalar(output: &mut [u16], values: &[u16], scale: f32) {
+    for (output, value) in output.iter_mut().zip(values) {
+        *output = f32_to_f16(f16_to_f32(*output) + f16_to_f32(*value) * scale);
+    }
+}
+
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon,fp16")]
-pub(crate) unsafe fn mad_f16_inplace(output: &mut [u16], values: &[u16], scale: f32) {
+unsafe fn mad_f16_inplace_neon(output: &mut [u16], values: &[u16], scale: f32) {
     use std::arch::aarch64::*;
 
     let scale: float16x8_t = std::mem::transmute(vdupq_n_u16(f32_to_f16(scale)));
@@ -69,20 +121,6 @@ pub(crate) unsafe fn mad_f16_inplace(output: &mut [u16], values: &[u16], scale: 
             output.as_mut_ptr(),
             std::mem::transmute(vfmaq_f16(accumulator, values, scale)),
         );
-    }
-}
-
-#[cfg(not(target_arch = "aarch64"))]
-pub(crate) fn scale_f16_inplace(values: &mut [u16], scale: f32) {
-    for value in values {
-        *value = f32_to_f16(f16_to_f32(*value) * scale);
-    }
-}
-
-#[cfg(not(target_arch = "aarch64"))]
-pub(crate) fn mad_f16_inplace(output: &mut [u16], values: &[u16], scale: f32) {
-    for (output, value) in output.iter_mut().zip(values) {
-        *output = f32_to_f16(f16_to_f32(*output) + f16_to_f32(*value) * scale);
     }
 }
 
@@ -904,25 +942,11 @@ impl TtsSession<'_> {
                             if score > max {
                                 rescale = (max - score).exp();
                                 max = score;
-                                #[cfg(target_arch = "aarch64")]
-                                unsafe {
-                                    scale_f16_inplace(accumulator, rescale);
-                                }
-                                #[cfg(not(target_arch = "aarch64"))]
                                 scale_f16_inplace(accumulator, rescale);
                             } else {
                                 weight = (score - max).exp();
                             }
                             let value_offset = row + kv_head * config.n_embd_head_v;
-                            #[cfg(target_arch = "aarch64")]
-                            unsafe {
-                                mad_f16_inplace(
-                                    accumulator,
-                                    &v_cache[value_offset..value_offset + config.n_embd_head_v],
-                                    weight,
-                                );
-                            }
-                            #[cfg(not(target_arch = "aarch64"))]
                             mad_f16_inplace(
                                 accumulator,
                                 &v_cache[value_offset..value_offset + config.n_embd_head_v],

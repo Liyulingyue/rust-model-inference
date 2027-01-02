@@ -61,6 +61,25 @@ fn media_prompt(
     system: &str,
     payload: &str,
 ) -> Result<Vec<u32>, String> {
+    if profile == Profile::MuseGlimmer {
+        let adapter = crate::models::template_text::for_arch(crate::models::muse_glimmer::ARCH)
+            .filter(|m| m.supports_media())
+            .ok_or("Muse Glimmer media adapter is not registered")?;
+        if !media.audio.is_empty() {
+            return Err("Muse Glimmer does not accept audio input".into());
+        }
+        let mut ids = adapter.render_single(
+            tokenizer,
+            template,
+            Some(system),
+            payload,
+            media.images.len(),
+            media.video.is_some(),
+            Some(false),
+        )?;
+        adapter.candidate_prefix(tokenizer, &mut ids)?;
+        return Ok(ids);
+    }
     crate::prompt::jinja::render_text_conversation(
         tokenizer,
         template,

@@ -52,6 +52,7 @@ enum PreTokenizer {
     /// `i` + `Phone`) and digits are chunked 1-3 at a time. Mirrors
     /// llama.cpp's `LLAMA_VOCAB_PRE_TYPE_GPT4O`.
     Gpt4o,
+    O200k,
     Inkling2,
     /// JetBrains Mellum 2.1 (`tokenizer.ggml.pre = "mellum2"`). Mirrors
     /// llama.cpp's `LLAMA_VOCAB_PRE_TYPE_MELLUM2`, which splits the text
@@ -834,6 +835,13 @@ impl BPETokenizer {
 
         let mut forced_add_bos = false;
         let mut ignore_merges = false;
+        // Muse Glimmer's pre-tokenizer aliases are resolved as a pair (see
+        // the `llama4` / `inkling2` arms below), so the architecture is read
+        // once here instead of inside the match.
+        let muse_glimmer = get_meta("general.architecture")
+            .as_ref()
+            .and_then(MetaValue::to_string_val)
+            == Some("muse-glimmer");
         let pre = if gemma4 {
             PreTokenizer::Gemma4
         } else {
@@ -912,6 +920,27 @@ impl BPETokenizer {
                     }
                 }
                 Some(MetaValue::String(value)) if value == "gpt-4o" => PreTokenizer::Gpt4o,
+                // Muse Glimmer's two published builds carry the same o200k
+                // pattern under two aliases: `llama4` in the ggml-org build
+                // and `inkling2` in the Meta QAT build. llama.cpp maps both
+                // of them to the GPT-4o pre-tokenizer, so both resolve to
+                // `O200k` here. The QAT build additionally needs the
+                // ignore-merges behaviour.
+                //
+                // The two aliases are resolved together instead of letting
+                // one of them fall through to the plain Inkling 2 path: a
+                // re-release that switches the alias must not silently
+                // change the tokenization. An alias this build does not know
+                // is an error (the guard below), not a fallback.
+                Some(MetaValue::String(value)) if value == "llama4" && muse_glimmer => {
+                    PreTokenizer::O200k
+                }
+                Some(MetaValue::String(value)) if value == "inkling2" && muse_glimmer => {
+                    // Meta's QAT export: the GPT-4o alias with ignore-merges.
+                    ignore_merges = true;
+                    PreTokenizer::O200k
+                }
+                Some(MetaValue::String(value)) if value == "llama4" => PreTokenizer::O200k,
                 Some(MetaValue::String(value)) if value == "inkling2" => PreTokenizer::Inkling2,
                 Some(MetaValue::String(value)) if value == "glm4" => PreTokenizer::Minicpm5,
                 // Mistral 3 / Tekken (`harshatheg/Ministral-3-3B-Instruct-2512-GGUF`):
@@ -933,11 +962,20 @@ impl BPETokenizer {
                 Some(MetaValue::String(value)) if value == "mellum2" => PreTokenizer::Mellum2,
                 Some(MetaValue::String(value)) => {
                     return Err(format!(
-                        "Unsupported tokenizer.ggml.pre {value:?}; expected qwen2, qwen35 or qwen4, hunyuan, hunyuan-dense, lfm2, llama-bpe, pixtral, falcon-h1, exaone, jina-v1-en, jina-v2-code, roberta-bpe, k2-horizon, minicpm5, gpt-4o, inkling2, tekken, mellum2, or glm4"
+                        "Unsupported tokenizer.ggml.pre {value:?}; expected qwen2, qwen35 or qwen4, hunyuan, hunyuan-dense, lfm2, llama-bpe, pixtral, falcon-h1, exaone, jina-v1-en, jina-v2-code, roberta-bpe, k2-horizon, minicpm5, gpt-4o, llama4, inkling2, tekken, mellum2, or glm4"
                     ));
                 }
                 _ => return Err("Missing or invalid tokenizer.ggml.pre".into()),
             };
+            // A Muse Glimmer checkpoint that declares another pre-tokenizer
+            // would be split with the wrong pattern and answer with garbage.
+            // Fail at load time instead of decoding nonsense.
+            if muse_glimmer && pre != PreTokenizer::O200k {
+                return Err(format!(
+                    "Muse Glimmer needs tokenizer.ggml.pre to be `llama4` or `inkling2`; the GGUF \
+                     declares {pre:?}"
+                ));
+            }
             forced_add_bos = force_add_bos;
             pre
         };
@@ -2487,6 +2525,19 @@ fn scan_qwen_ranges(text: &str, pre: PreTokenizer) -> Vec<Range<usize>> {
     if pre == PreTokenizer::HunyuanDense {
         return scan_hunyuan_dense_ranges(text);
     }
+    if pre == PreTokenizer::O200k {
+        use tokenizers::utils::SysRegex;
+        static PATTERN: std::sync::OnceLock<SysRegex> = std::sync::OnceLock::new();
+        let pattern = PATTERN.get_or_init(|| {
+            SysRegex::new(concat!(
+                r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|",
+                r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|",
+                r"\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+            ))
+            .expect("valid o200k pre-tokenizer pattern")
+        });
+        return regex_ranges(text, pattern);
+    }
     if pre == PreTokenizer::Inkling2 {
         return scan_inkling2_ranges(text);
     }
@@ -2758,6 +2809,10 @@ fn scan_inkling2_ranges(text: &str) -> Vec<Range<usize>> {
         ))
         .expect("valid Inkling 2 pre-tokenizer pattern")
     });
+    regex_ranges(text, pattern)
+}
+
+fn regex_ranges(text: &str, pattern: &tokenizers::utils::SysRegex) -> Vec<Range<usize>> {
     let mut ranges = Vec::new();
     let mut start = 0;
     for (a, b) in pattern.find_iter(text) {
@@ -2779,6 +2834,15 @@ fn inkling2_preserves_uncased_letters_and_combining_marks() {
     assert_eq!(
         scan_qwen_words("  中文 cafe\u{301}1234", PreTokenizer::Inkling2),
         [" ", " 中文", " cafe\u{301}", "123", "4"]
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn llama4_o200k_splits_unicode_case_and_keeps_cjk_prefix() {
+    assert_eq!(
+        scan_qwen_words("jeÉté 中文 a's1234", PreTokenizer::O200k),
+        ["je", "Été", " 中文", " a's", "123", "4"]
     );
 }
 
@@ -2871,6 +2935,15 @@ mod tests {
     }
 
     fn tokenizer_with_pre(pre: Option<&str>) -> Result<BPETokenizer, String> {
+        tokenizer_with_arch_and_pre(None, pre)
+    }
+
+    /// The same fixture plus an architecture, for the pre-tokenizer aliases
+    /// a checkpoint resolves from its architecture.
+    fn tokenizer_with_arch_and_pre(
+        arch: Option<&str>,
+        pre: Option<&str>,
+    ) -> Result<BPETokenizer, String> {
         let mut metadata: HashMap<String, MetaValue> = HashMap::from([
             (
                 "tokenizer.ggml.model".to_string(),
@@ -2901,7 +2974,38 @@ mod tests {
         if let Some(pre) = pre {
             metadata.insert("tokenizer.ggml.pre".into(), MetaValue::String(pre.into()));
         }
+        if let Some(arch) = arch {
+            metadata.insert(
+                "general.architecture".into(),
+                MetaValue::String(arch.into()),
+            );
+        }
         BPETokenizer::from_gguf_metadata(|key| metadata.get(key).cloned())
+    }
+
+    /// Muse Glimmer's two published builds carry the same o200k pattern
+    /// under two aliases: `llama4` in the ggml-org build and `inkling2` in
+    /// the Meta QAT build. Both have to resolve to the o200k pre-tokenizer,
+    /// and a checkpoint that declares another pre-tokenizer has to be
+    /// rejected instead of being split with the wrong pattern.
+    #[test]
+    fn muse_glimmer_resolves_both_o200k_aliases_and_rejects_others() {
+        for pre in ["llama4", "inkling2"] {
+            let tokenizer = tokenizer_with_arch_and_pre(Some("muse-glimmer"), Some(pre)).unwrap();
+            assert_eq!(tokenizer.pre, PreTokenizer::O200k, "{pre}");
+        }
+        // The Meta QAT build carries the ignore-merges behaviour; the
+        // ggml-org build does not.
+        let qat = tokenizer_with_arch_and_pre(Some("muse-glimmer"), Some("inkling2")).unwrap();
+        assert!(qat.ignore_merges);
+        let ggml_org = tokenizer_with_arch_and_pre(Some("muse-glimmer"), Some("llama4")).unwrap();
+        assert!(!ggml_org.ignore_merges);
+
+        // Another pre-tokenizer is an error, not a silent fallback.
+        let error = tokenizer_with_arch_and_pre(Some("muse-glimmer"), Some("qwen2")).unwrap_err();
+        assert!(error.contains("Muse Glimmer"), "{error}");
+        // The same aliases stay valid for every other architecture.
+        assert!(tokenizer_with_arch_and_pre(Some("inkling2"), Some("inkling2")).is_ok());
     }
 
     #[test]

@@ -9,15 +9,54 @@ use crate::ops::{
 use rand::SeedableRng;
 
 const D: usize = 768;
-const TEXT: usize = 152064;
 const CODES: usize = 6562;
 const EOS: usize = CODES - 1;
 const CONTEXT: usize = 4096;
-const TEXT_EOS: u32 = 151692;
-const AUDIO_BOS: u32 = 151687;
 
-pub(super) fn validate(model: &Speech) -> Result<()> {
+#[derive(Clone, Copy)]
+struct Spec {
+    text: usize,
+    text_eos: u32,
+    audio_bos: u32,
+    hidden: usize,
+    vocab: usize,
+    text_ty: GGMLType,
+    code_ty: GGMLType,
+    head_ty: GGMLType,
+    proj_ty: GGMLType,
+}
+
+fn spec(version: Version) -> Spec {
     use GGMLType::{F16, F32};
+    match version {
+        Version::V45 => Spec {
+            text: 152064,
+            text_eos: 151692,
+            audio_bos: 151687,
+            hidden: 4096,
+            vocab: 152064 + CODES,
+            text_ty: F32,
+            code_ty: F32,
+            head_ty: F32,
+            proj_ty: F32,
+        },
+        Version::V55 => Spec {
+            text: 248144,
+            text_eos: 248101,
+            audio_bos: 248100,
+            hidden: 2048,
+            vocab: 32000,
+            text_ty: F16,
+            code_ty: F16,
+            head_ty: F16,
+            proj_ty: F16,
+        },
+    }
+}
+
+pub(super) fn validate(model: &Speech, version: Version) -> Result<()> {
+    use GGMLType::{F16, F32};
+    let spec = spec(version);
     let s = model.tts.as_ref();
     check_arch(s, "llama")?;
     for (field, expected) in [
@@ -30,7 +69,7 @@ pub(super) fn validate(model: &Speech) -> Result<()> {
         ("attention.key_length", 64),
         ("attention.value_length", 64),
         ("rope.dimension_count", 64),
-        ("vocab_size", TEXT + CODES),
+        ("vocab_size", spec.vocab),
     ] {
         if s.metadata(&format!("llama.{field}"))
             .and_then(|v| v.to_u64())
@@ -51,14 +90,22 @@ pub(super) fn validate(model: &Speech) -> Result<()> {
             return Err(format!("Invalid MiniCPM-o TTS llama.{field}"));
         }
     }
+    let head_shape: &[u64] = match version {
+        Version::V45 => &[6562, 768],
+        Version::V55 => &[768, 6562],
+    };
     for (key, shape, ty) in [
-        ("token_embd", &[768, 158626][..], F16),
-        ("emb_text", &[768, 152064], F32),
-        ("emb_code.0", &[768, 6562], F32),
-        ("head_code.0", &[6562, 768], F32),
+        ("token_embd", &[768, spec.vocab as u64][..], F16),
+        ("emb_text", &[768, spec.text as u64], spec.text_ty),
+        ("emb_code.0", &[768, 6562], spec.code_ty),
+        ("head_code.0", head_shape, spec.head_ty),
         ("output_norm", &[768], F32),
-        ("projector_semantic.linear1", &[4096, 768], F32),
-        ("projector_semantic.linear2", &[768, 768], F32),
+        (
+            "projector_semantic.linear1",
+            &[spec.hidden as u64, 768],
+            spec.proj_ty,
+        ),
+        ("projector_semantic.linear2", &[768, 768], spec.proj_ty),
     ] {
         check_shape(s, &format!("{key}.weight"), shape, ty)?;
     }
@@ -69,6 +116,11 @@ pub(super) fn validate(model: &Speech) -> Result<()> {
             &[768],
             F32,
         )?;
+    }
+    if version == Version::V55 {
+        for suffix in ["weight", "bias"] {
+            check_shape(s, &format!("projector_semantic_norm.{suffix}"), &[768], F32)?;
+        }
     }
     // The shared Llama loader expects a complete, already checked trunk.
     for i in 0..20 {
@@ -89,20 +141,28 @@ pub(super) fn validate(model: &Speech) -> Result<()> {
     Ok(())
 }
 
+enum Head<'a> {
+    Fused(&'a [f32]),
+    Linear(Linear<'a>),
+}
+
 pub struct Talker<'a> {
     model: &'a Speech,
     decoder: LlamaSession<'a>,
     text: Linear<'a>,
     code: Linear<'a>,
-    head: &'a [f32],
+    head: Head<'a>,
+    version: Version,
     rng: rand::rngs::StdRng,
 }
 
 impl<'a> Talker<'a> {
     pub fn new(model: &'a Speech, seed: u64) -> Result<Self> {
+        let version = model.version()?;
+        let spec = spec(version);
         let s = model.tts.as_ref();
         // The Llama embedding-input API exports hidden states on host.
-        let decoder = LlamaSession::from_source_with_compute(
+        let decoder = LlamaSession::from_source_embedding_only(
             s,
             model.pool.n_threads(),
             KvFormat::F32,
@@ -110,19 +170,31 @@ impl<'a> Talker<'a> {
             1,
             ComputePolicy::Cpu,
         )?;
-        let text = Linear::from_source(s, "emb_text.weight", None, D, TEXT)?;
+        let text = Linear::from_source(s, "emb_text.weight", None, D, spec.text)?;
         let code = Linear::from_source(s, "emb_code.0.weight", None, D, CODES)?;
-        let head = bytemuck::try_cast_slice(
-            s.tensor_slice("head_code.0.weight")
-                .ok_or("Missing TTS code head")?,
-        )
-        .map_err(|_| "Invalid TTS output alignment")?;
+        let head = match version {
+            Version::V45 => Head::Fused(
+                bytemuck::try_cast_slice(
+                    s.tensor_slice("head_code.0.weight")
+                        .ok_or("Missing TTS code head")?,
+                )
+                .map_err(|_| "Invalid TTS output alignment")?,
+            ),
+            Version::V55 => Head::Linear(Linear::from_source(
+                s,
+                "head_code.0.weight",
+                None,
+                D,
+                CODES,
+            )?),
+        };
         Ok(Self {
             model,
             decoder,
             text,
             code,
             head,
+            version,
             rng: rand::rngs::StdRng::seed_from_u64(seed),
         })
     }
@@ -131,17 +203,18 @@ impl<'a> Talker<'a> {
         self.decoder.reset()
     }
 
-    fn condition(&self, ids: &[u32], hidden: &[f32], duplex: bool) -> Result<Vec<f32>> {
+    fn condition(&self, ids: &[u32], hidden: &[f32], duplex_end: Option<bool>) -> Result<Vec<f32>> {
+        let spec = spec(self.version);
         if ids.len() > CONTEXT
-            || hidden.len() != ids.len() * 4096
-            || ids.iter().any(|&id| id as usize >= TEXT)
+            || hidden.len() != ids.len() * spec.hidden
+            || ids.iter().any(|&id| id as usize >= spec.text)
         {
             return Err("Invalid MiniCPM-o TTS text/hidden rows".into());
         }
         let net = self.model.net(&self.model.tts);
         let mut output = Vec::with_capacity((ids.len() + 2) * D);
         if !ids.is_empty() {
-            let mut x = net.linear("projector_semantic.linear1", hidden, 4096, D)?;
+            let mut x = net.linear("projector_semantic.linear1", hidden, spec.hidden, D)?;
             relu_inplace(&mut x);
             let projected = net.linear("projector_semantic.linear2", &x, D, D)?;
             for (&id, row) in ids.iter().zip(projected.chunks_exact(D)) {
@@ -153,11 +226,13 @@ impl<'a> Talker<'a> {
                 vec_scaled_add_inplace(scale, row, y);
             }
         }
-        for &id in if duplex {
-            &[AUDIO_BOS][..]
-        } else {
-            &[TEXT_EOS, AUDIO_BOS]
-        } {
+        let suffix: &[u32] = match (self.version, duplex_end) {
+            (Version::V45, Some(_)) => &[spec.audio_bos],
+            (Version::V45, None) => &[spec.text_eos, spec.audio_bos],
+            (Version::V55, Some(false)) => &[spec.audio_bos],
+            (Version::V55, _) => &[spec.text_eos, spec.audio_bos],
+        };
+        for &id in suffix {
             let start = output.len();
             output.resize(start + D, 0.);
             self.text.embedding_lookup(id, &mut output[start..])?;
@@ -166,16 +241,22 @@ impl<'a> Talker<'a> {
     }
 
     fn logits(&self) -> Result<Vec<f32>> {
-        // OpenBMB stores the fused, weight-normalized head transposed.
-        let mut scores = vec![0.; CODES];
-        for (&v, row) in self
-            .decoder
-            .last_hidden()
-            .iter()
-            .zip(self.head.chunks_exact(CODES))
-        {
-            vec_scaled_add_inplace(v, row, &mut scores);
-        }
+        let scores = match &self.head {
+            // 4.5 stores the fused, weight-normalized head transposed.
+            Head::Fused(head) => {
+                let mut scores = vec![0.; CODES];
+                for (&v, row) in self
+                    .decoder
+                    .last_hidden()
+                    .iter()
+                    .zip(head.chunks_exact(CODES))
+                {
+                    vec_scaled_add_inplace(v, row, &mut scores);
+                }
+                scores
+            }
+            Head::Linear(head) => head.forward(&self.model.pool, self.decoder.last_hidden(), 1)?,
+        };
         if scores.iter().any(|x| !x.is_finite()) {
             return Err("Invalid MiniCPM-o speech logits".into());
         }
@@ -199,11 +280,18 @@ impl<'a> Talker<'a> {
         }
         let duplex = duplex_end.is_some();
         let min = match duplex_end {
+            _ if self.version == Version::V55 => {
+                if duplex_end == Some(false) && self.decoder.seq_len != 0 {
+                    26
+                } else {
+                    0
+                }
+            }
             None => (ids.len() * 5).min(50),
             Some(false) if self.decoder.seq_len != 0 => CHUNK,
             _ => 0,
         };
-        let condition = self.condition(ids, hidden, duplex)?;
+        let condition = self.condition(ids, hidden, duplex_end)?;
         if self.decoder.seq_len + condition.len() / D + max_codes > CONTEXT {
             return Err("MiniCPM-o TTS context exhausted".into());
         }
@@ -234,9 +322,10 @@ impl<'a> Talker<'a> {
                 for logit in &mut logits {
                     *logit /= temperature;
                 }
-                // generate_chunk only applies the repetition processor.
-                // generate also filters after (but not on) the BOS step.
-                if duplex || i == 0 {
+                // generate_chunk only applies the repetition processor, so
+                // duplex draws from the full vocabulary. Simplex generate
+                // applies top-k/top-p after the BOS step.
+                if i == 0 || duplex {
                     sample_top_k_draw(&logits, CODES, &mut self.rng)
                 } else {
                     let mut options = sample_top_k(&logits, CODES);
@@ -301,7 +390,7 @@ mod tests {
         ) {
             let mut decoder = Talker::new(model, 17).unwrap();
             let ids = [9707, 11, 1879, 0];
-            let condition = decoder.condition(&ids, hidden, false).unwrap();
+            let condition = decoder.condition(&ids, hidden, None).unwrap();
             if !isolated {
                 // Check the normalized projection separately from the much larger text embedding.
                 let mut semantic = condition[..ids.len() * D].to_vec();
@@ -314,8 +403,11 @@ mod tests {
             }
             compare("condition", &condition, if isolated { 0.001 } else { 0.05 });
             if isolated {
+                let Head::Fused(head) = decoder.head else {
+                    unreachable!()
+                };
                 let head: Vec<_> = (0..CODES)
-                    .flat_map(|i| decoder.head.iter().skip(i).step_by(CODES).copied())
+                    .flat_map(|i| head.iter().skip(i).step_by(CODES).copied())
                     .collect();
                 compare("original_head", &head, 0.01);
             }

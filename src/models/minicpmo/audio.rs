@@ -1,5 +1,7 @@
 //! Whisper audio encoder with chunked attention and the LLM input projector.
-use super::{vision::Encoder, WIDTH};
+use super::vision::Encoder;
+#[cfg(any(test, feature = "vulkan"))]
+use super::WIDTH;
 use crate::core::tensor::TensorSource;
 use crate::ops::audio::frontend::{periodic_hann_window, reflect_pad, RealFft, FFT_SIZE, HOP};
 use crate::ops::nn::load_float_values;
@@ -36,13 +38,33 @@ pub fn validate(s: &dyn TensorSource) -> Result<(), String> {
     if s.metadata("general.architecture")
         .and_then(|v| v.to_string_val())
         != Some("whisper")
+    {
+        return Err("MiniCPM-o requires the Whisper audio projector".into());
+    }
+    let width = s
+        .tensor_info("audio_projector.linear2.weight")
+        .and_then(|info| info.dims.first().copied())
+        .and_then(|value| usize::try_from(value).ok())
+        .filter(|width| matches!(*width, 4096 | 2048))
+        .ok_or("MiniCPM-o requires the Whisper audio projector")?;
+    if !s
+        .tensor_info("audio_projector.linear2.weight")
+        .is_some_and(|info| info.dims == [width as u64, width as u64])
         || !s
-            .tensor_info("audio_projector.linear2.weight")
-            .is_some_and(|i| i.dims == [4096, 4096])
+            .tensor_info("audio_projector.linear1.weight")
+            .is_some_and(|info| info.dims == [DIM as u64, width as u64])
     {
         return Err("MiniCPM-o requires the Whisper audio projector".into());
     }
     Ok(())
+}
+
+pub(super) fn width(s: &dyn TensorSource) -> Result<usize, String> {
+    validate(s)?;
+    s.tensor_info("audio_projector.linear2.weight")
+        .and_then(|info| info.dims.first().copied())
+        .and_then(|value| usize::try_from(value).ok())
+        .ok_or_else(|| "MiniCPM-o requires the Whisper audio projector".into())
 }
 
 fn frames(samples: usize) -> Result<usize, String> {
@@ -53,18 +75,45 @@ fn frames(samples: usize) -> Result<usize, String> {
 }
 
 pub fn expand(prompt: &[u32], clips: &[Vec<f32>], budget: usize) -> Result<Vec<u32>, String> {
-    if clips.is_empty() || prompt.iter().filter(|&&id| id == 151698).count() != clips.len() {
+    expand_with(prompt, clips, budget, 151698, 151697, 151698, 151699)
+}
+
+pub(super) fn expand_with(
+    prompt: &[u32],
+    clips: &[Vec<f32>],
+    budget: usize,
+    marker: u32,
+    start: u32,
+    pad: u32,
+    end: u32,
+) -> Result<Vec<u32>, String> {
+    expand_with_ranges(prompt, clips, budget, marker, start, pad, end).map(|(ids, _)| ids)
+}
+
+pub(super) fn expand_with_ranges(
+    prompt: &[u32],
+    clips: &[Vec<f32>],
+    budget: usize,
+    marker: u32,
+    start: u32,
+    pad: u32,
+    end: u32,
+) -> Result<(Vec<u32>, Vec<std::ops::Range<usize>>), String> {
+    if clips.is_empty() || prompt.iter().filter(|&&id| id == marker).count() != clips.len() {
         return Err("MiniCPM-o requires one <|audio|> per clip".into());
     }
     let mut ids = Vec::new();
+    let mut ranges = Vec::with_capacity(clips.len());
     let mut iter = clips.iter();
     for &id in prompt {
-        if id == 151698 {
+        if id == marker {
             let clip = iter.next().ok_or("Missing audio attachment")?;
             let rows = frames(clip.len())?.div_ceil(2) / STEP;
-            ids.push(151697);
-            ids.extend(std::iter::repeat_n(151698, rows));
-            ids.push(151699);
+            ids.push(start);
+            let begin = ids.len();
+            ids.extend(std::iter::repeat_n(pad, rows));
+            ranges.push(begin..ids.len());
+            ids.push(end);
         } else {
             ids.push(id)
         }
@@ -72,7 +121,7 @@ pub fn expand(prompt: &[u32], clips: &[Vec<f32>], budget: usize) -> Result<Vec<u
             return Err("MiniCPM-o audio exceeds the context budget".into());
         }
     }
-    Ok(ids)
+    Ok((ids, ranges))
 }
 
 fn log_mel(source: &dyn TensorSource, samples: &[f32]) -> Result<Vec<f32>, String> {
@@ -232,10 +281,21 @@ pub(super) fn encode(
     pool: &Arc<ComputePool>,
     samples: &[f32],
 ) -> Result<Vec<f32>, String> {
+    encode_with_width(source, pool, samples, super::WIDTH)
+}
+
+pub(super) fn encode_with_width(
+    source: &dyn TensorSource,
+    pool: &Arc<ComputePool>,
+    samples: &[f32],
+    width: usize,
+) -> Result<Vec<f32>, String> {
     let mel = log_mel(source, samples)?;
     #[cfg(feature = "vulkan")]
-    if let Some(rows) = super::device::tower(|ctx| device::Whisper::clip(ctx, source, &mel))? {
-        return Ok(rows);
+    if width == super::WIDTH {
+        if let Some(rows) = super::device::tower(|ctx| device::Whisper::clip(ctx, source, &mel))? {
+            return Ok(rows);
+        }
     }
     let enc = Encoder { source, pool };
     let first = enc.convolution(
@@ -259,26 +319,26 @@ pub(super) fn encode(
     for layer in 0..24 {
         enc.block(layer, &mut x, &mut AudioKv::default())?
     }
-    project(&enc, &x)
+    project(&enc, &x, width)
 }
 
-fn project(enc: &Encoder<'_>, x: &[f32]) -> Result<Vec<f32>, String> {
+fn project(enc: &Encoder<'_>, x: &[f32], width: usize) -> Result<Vec<f32>, String> {
     let hidden = enc.norm("encoder.ln_post", x, DIM, 1e-5)?;
-    let mut ff = enc.project("audio_projector.linear1", &hidden, DIM, WIDTH, true)?;
+    let mut ff = enc.project("audio_projector.linear1", &hidden, DIM, width, true)?;
     for v in &mut ff {
         *v = v.max(0.);
     }
-    let projected = enc.project("audio_projector.linear2", &ff, WIDTH, WIDTH, true)?;
-    Ok(pool_rows(&projected))
+    let projected = enc.project("audio_projector.linear2", &ff, width, width, true)?;
+    Ok(pool_rows(&projected, width))
 }
 
-fn pool_rows(projected: &[f32]) -> Vec<f32> {
-    let mut out = vec![0.; projected.len() / (WIDTH * STEP) * WIDTH];
+fn pool_rows(projected: &[f32], width: usize) -> Vec<f32> {
+    let mut out = vec![0.; projected.len() / (width * STEP) * width];
     for (row, group) in out
-        .chunks_exact_mut(WIDTH)
-        .zip(projected.chunks_exact(WIDTH * STEP))
+        .chunks_exact_mut(width)
+        .zip(projected.chunks_exact(width * STEP))
     {
-        for value in group.chunks_exact(WIDTH) {
+        for value in group.chunks_exact(width) {
             vec_scaled_add_inplace(0.2, value, row);
         }
     }
@@ -310,6 +370,7 @@ impl AudioStream {
         pcm: &[f32],
         cancel: &dyn Fn() -> bool,
     ) -> Result<Vec<f32>, String> {
+        let width = width(source)?;
         if pcm.len() != 16_000 || pcm.iter().any(|x| !x.is_finite() || x.abs() > 1.) {
             return Err("MiniCPM-o duplex requires one second of mono audio at 16 kHz".into());
         }
@@ -337,7 +398,7 @@ impl AudioStream {
             past = 0;
         }
         #[cfg(feature = "vulkan")]
-        {
+        if width == super::WIDTH {
             use crate::compute::ComputePolicy;
             let policy = ComputePolicy::legacy();
             if policy == ComputePolicy::Cpu {
@@ -387,7 +448,7 @@ impl AudioStream {
             }
             enc.block(i, &mut x, cache)?;
         }
-        project(&enc, &x)
+        project(&enc, &x, width)
     }
 }
 
@@ -430,6 +491,50 @@ mod tests {
         assert_eq!(frames(480000).unwrap(), 3000);
         assert!(frames(480001).is_err());
         assert!(expand(&[151698, 151698], &[vec![0.; 16000]], 128).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires MINICPMO_AUDIO, MINICPMO_WAV and MINICPMO_AUDIO_F32"]
+    fn audio_projection_matches_oracle_v55() {
+        use crate::format::ggufrs::{open_model_source, ComponentRole};
+        let source = open_model_source(
+            std::path::Path::new(&std::env::var_os("MINICPMO_AUDIO").unwrap()),
+            ComponentRole::Mmproj,
+        )
+        .unwrap();
+        let wave = std::fs::read(std::env::var_os("MINICPMO_WAV").unwrap()).unwrap();
+        let pcm = crate::ops::audio::frontend::decode_pcm16_wav(&wave).unwrap();
+        let pool = Arc::new(ComputePool::new(8));
+        let width = super::width(source.as_ref()).unwrap();
+        assert_eq!(width, 2048);
+        let got = encode_with_width(source.as_ref(), &pool, &pcm, width).unwrap();
+        let bytes = std::fs::read(std::env::var_os("MINICPMO_AUDIO_F32").unwrap()).unwrap();
+        let oracle: Vec<f32> = bytes
+            .chunks_exact(4)
+            .map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()))
+            .collect();
+        let rows = oracle.len() / width;
+        assert_eq!(got.len(), oracle.len());
+        let mut max_abs = 0f32;
+        let mut num = 0f64;
+        let mut den = 0f64;
+        let mut dot = 0f64;
+        let mut na = 0f64;
+        let mut nb = 0f64;
+        for (a, b) in got.iter().zip(&oracle) {
+            let d = (a - b).abs();
+            max_abs = max_abs.max(d);
+            num += (d as f64) * (d as f64);
+            den += (*b as f64) * (*b as f64);
+            dot += (*a as f64) * (*b as f64);
+            na += (*a as f64) * (*a as f64);
+            nb += (*b as f64) * (*b as f64);
+        }
+        let rel_l2 = (num / den.max(1e-30)).sqrt();
+        let cos = dot / ((na.sqrt() * nb.sqrt()).max(1e-30));
+        eprintln!("v55 audio rows={rows} max_abs={max_abs:.6} rel_l2={rel_l2:.6} cos={cos:.7}");
+        assert!(rel_l2 < 0.05, "audio rel_l2 {rel_l2}");
+        assert!(cos > 0.999, "audio cos {cos}");
     }
     #[test]
     fn audio_slots_follow_strided_conv_and_pooling() {

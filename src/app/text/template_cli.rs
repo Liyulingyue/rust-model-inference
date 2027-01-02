@@ -5,6 +5,7 @@ use crate::app::jev::{self, JevInputs};
 use crate::core::tensor::TensorSource;
 use crate::core::thread_pool::ComputePool;
 use crate::core::tokenizer::{BPETokenizer, EncodeOptions};
+use crate::models::template_text::{self, PlainTextSink};
 use crate::models::translation;
 use crate::ops::generation_runtime::{GenerationRequest, RankedSampling, StdoutSink, TextRuntime};
 use crate::prompt::jinja::{render_text_conversation, Options};
@@ -25,6 +26,7 @@ pub fn validate_template_text_options(arch: &str, options: &CliOptions) -> Resul
 /// the architecture instead would be a second allow-list that could
 /// disagree with the runtime's own answer.
 fn validate_options(arch: &str, options: &CliOptions) -> Result<(), String> {
+    let supports_media = template_text::supports_media(arch);
     if let Some(direction) = &options.translate {
         if !translation::supports(arch) {
             return Err(format!("Architecture {arch} does not support --translate"));
@@ -103,7 +105,12 @@ fn validate_options(arch: &str, options: &CliOptions) -> Result<(), String> {
                     | "--profile"
             )
         };
-        if !common && !for_mode {
+        let media_flag = supports_media
+            && (flag == "--mmproj"
+                || (!options.serve
+                    && !options.bench
+                    && matches!(flag.as_str(), "--image" | "--video")));
+        if !common && !for_mode && !media_flag {
             let mode = if options.serve {
                 "server mode"
             } else if options.jev {
@@ -115,6 +122,14 @@ fn validate_options(arch: &str, options: &CliOptions) -> Result<(), String> {
                 "Architecture {arch} does not support {flag} in {mode}"
             ));
         }
+    }
+    if supports_media
+        && (options.image.is_some() || options.video.is_some())
+        && options.mmproj.is_none()
+    {
+        return Err(format!(
+            "Architecture {arch} requires --mmproj for image or video input"
+        ));
     }
     if let Some(flag) = &options.invalid_budget_flag {
         return Err(format!("{flag} requires a positive integer"));
@@ -203,6 +218,36 @@ pub fn run_template_text_cli(
         })
         .transpose()?
         .flatten();
+    let mmproj = options
+        .mmproj
+        .as_deref()
+        .map(|path| {
+            use crate::format::ggufrs::{open_model_source, ComponentRole};
+            open_model_source(path, ComponentRole::Mmproj)
+                .map(Arc::from)
+                .map_err(|e| e.to_string())
+        })
+        .transpose()?;
+    let images = options
+        .image
+        .as_deref()
+        .map(std::fs::read)
+        .transpose()
+        .map_err(|e| format!("Cannot read image input: {e}"))?
+        .into_iter()
+        .collect::<Vec<_>>();
+    let profile = crate::app::media::video::Profile::for_model(source.as_ref(), &arch);
+    let video = options
+        .video
+        .as_deref()
+        .map(|path| crate::app::media::video::decode(path, profile).map(Arc::new))
+        .transpose()?;
+    let media = crate::app::audio_chat::Media {
+        audio: &[],
+        images: &images,
+        video: video.as_ref(),
+    };
+    let adapter = template_text::for_arch(&arch).ok_or("Missing template runtime")?;
     let runtime_options = super::RuntimeOptions::from_model(
         source.clone(),
         Arc::new(ComputePool::new(threads)),
@@ -212,7 +257,8 @@ pub fn run_template_text_cli(
     .with_kv_format(options.kv_format)
     .with_threads(threads)
     .with_max_context(options.effective_max_context())
-    .with_prefill_batch_size(prefill_batch_size);
+    .with_prefill_batch_size(prefill_batch_size)
+    .with_mmproj(mmproj);
     let mut runtime = super::build_text_runtime(&arch, runtime_options)?;
     if let Some(direction) = &options.translate {
         use std::io::{BufRead, Write};
@@ -246,11 +292,48 @@ pub fn run_template_text_cli(
         return emit(None);
     }
     if let Some(inputs) = jev {
-        let mut scorer = jev::TemplateScorer::new(
-            runtime.as_mut(),
-            &tokenizer,
-            template.as_ref().ok_or("JEV requires a chat template")?,
-        )?;
+        let template = template.as_ref().ok_or("JEV requires a chat template")?;
+        if !images.is_empty() || video.is_some() {
+            use crate::app::audio_chat;
+            return match inputs {
+                JevInputs::Single {
+                    context,
+                    questions,
+                    positive,
+                } => {
+                    let results = audio_chat::score(
+                        profile,
+                        runtime.as_mut(),
+                        &tokenizer,
+                        template,
+                        media,
+                        &context,
+                        &questions,
+                        positive.as_deref(),
+                    )?;
+                    jev::single::print_results(&results, options.jev_output_json)
+                }
+                JevInputs::Grouped {
+                    context,
+                    questions,
+                    mode,
+                } => {
+                    let results = audio_chat::score_grouped(
+                        profile,
+                        source,
+                        runtime.as_mut(),
+                        &tokenizer,
+                        template,
+                        media,
+                        &context,
+                        &questions,
+                        mode,
+                    )?;
+                    jev::grouped::print_grouped_results(&results, options.jev_output_json)
+                }
+            };
+        }
+        let mut scorer = jev::TemplateScorer::new(runtime.as_mut(), &tokenizer, template)?;
         return match inputs {
             JevInputs::Single {
                 context,
@@ -276,13 +359,25 @@ pub fn run_template_text_cli(
 
     let prompt = options.prompt.as_deref().ok_or("--prompt is required")?;
     let tokens = if let Some(template) = template.as_ref() {
-        render_text_conversation(
-            tokenizer.as_ref(),
-            template,
-            None,
-            prompt,
-            Some(options.thinking.unwrap_or(false)),
-        )?
+        if adapter.supports_media() {
+            adapter.render_single(
+                &tokenizer,
+                template,
+                None,
+                prompt,
+                images.len(),
+                video.is_some(),
+                options.thinking,
+            )?
+        } else {
+            render_text_conversation(
+                tokenizer.as_ref(),
+                template,
+                None,
+                prompt,
+                Some(options.thinking.unwrap_or(false)),
+            )?
+        }
     } else {
         tokenizer.encode(
             prompt,
@@ -293,13 +388,24 @@ pub fn run_template_text_cli(
         )
     };
     let mut request = cli_generation_request(tokens, options, runtime.as_ref())?;
+    request.images = images;
+    request.video = video;
     if translation::supports(&arch) {
         request.sampling.temperature = options.temperature.unwrap_or(translation::TEMPERATURE);
         request.sampling.repetition_penalty =
             options.repetition_penalty.unwrap_or(translation::PENALTY);
     }
     let started = Instant::now();
-    let generated = runtime.generate(&request, &mut StdoutSink)?;
+    let generated =
+        if let Some(parser) = template.as_ref().and_then(|_| adapter.plain_text_parser()) {
+            let mut stdout = StdoutSink;
+            let mut sink = PlainTextSink::new(parser, &mut stdout);
+            let generated = runtime.generate(&request, &mut sink)?;
+            sink.finish()?;
+            generated
+        } else {
+            runtime.generate(&request, &mut StdoutSink)?
+        };
     println!();
     if options.bench || options.profile {
         eprintln!(
@@ -379,6 +485,33 @@ pub(crate) fn apply_ranked_sampling(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attachments_require_a_projector_and_a_media_runtime() {
+        for flag in ["--image", "--video"] {
+            let argv = [
+                "rmi",
+                "--model",
+                "text.gguf",
+                "--prompt",
+                "describe",
+                flag,
+                "media",
+                "--mmproj",
+                "vision.gguf",
+            ]
+            .map(str::to_owned);
+            let options = crate::app::parse_cli_options(&argv).unwrap();
+            validate_template_text_options(crate::models::muse_glimmer::ARCH, &options).unwrap();
+            assert!(validate_template_text_options("minicpm5_moe", &options).is_err());
+            let missing = crate::app::parse_cli_options(&argv[..7]).unwrap();
+            assert!(
+                validate_template_text_options(crate::models::muse_glimmer::ARCH, &missing)
+                    .unwrap_err()
+                    .contains("--mmproj")
+            );
+        }
+    }
 
     #[test]
     fn ranked_sampling_is_only_for_generation() {

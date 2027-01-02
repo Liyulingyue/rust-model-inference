@@ -1,6 +1,6 @@
 [package]
 name = "rust-model-inference"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Zero-allocation, mmap zero-copy LLM inference engine in pure Rust"
 license = "Apache-2.0"
@@ -9,7 +9,29 @@ documentation = "https://docs.rs/rust-model-inference"
 readme = "README.md"
 keywords = ["llm", "inference", "gguf", "mmap", "quantization"]
 categories = ["science", "algorithms", "command-line-utilities", "multimedia::images"]
-rust-version = "1.85"
+# The minimum supported Rust version, measured rather than guessed.
+#
+# Three floors live in this crate and the highest one wins:
+#
+# * 1.87 -- the crate's own code uses `is_multiple_of` (the integer
+#   version), in the hot paths of `src/compute/linear.rs` and
+#   `src/vulkan/dense.rs`.
+# * 1.88 -- the dependency set: `icu_* 2.3` (`idna` -> `url` -> `reqwest`)
+#   refuses to build on anything older, and that is the set a consumer
+#   resolves by default.
+# * 1.89 -- the AVX-512 and AMX intrinsics in `std::arch::x86_64` were
+#   unstable before that (`stdarch_x86_avx512`, `x86_amx_intrinsics`), and
+#   this crate uses them unconditionally: on 1.88 the build fails with 238
+#   `E0658` errors. This floor has nothing to do with the CPU -- the
+#   intrinsics have to type-check even on a machine that will never run
+#   them.
+#
+# The old value (1.85) was below all three, so a consumer on an old
+# toolchain got a pile of confusing errors instead of cargo's
+# "requires rustc 1.89". The CI job "MSRV build" builds the crate with
+# exactly this version, so the number cannot drift away from the code
+# again.
+rust-version = "1.89"
 
 # What goes into the published .crate. crates.io caps the archive at
 # 10 MiB; the full tree is 57 MiB, mostly the oracle fixtures under
@@ -37,6 +59,14 @@ parity-trace = []
 # Reproduce ggml's f16-accumulating NEON dot bit for bit instead of
 # accumulating in f32. Off by default: see TODO-025. The f16 *storage* is
 # unaffected either way -- this only picks the accumulator width.
+#
+# This feature does NOT require the consumer to pass
+# `-C target-feature=+fp16`: the assembly that needs it (`fmla .8h`) carries
+# its own `#[target_feature(enable = "fp16")]`, so the crate builds for
+# aarch64 with no FP16 flag at all. That matters, because a crate-wide
+# `+fp16` also turns `is_aarch64_feature_detected!("fp16")` into a constant
+# `true`, and the runtime guard that keeps the half-precision paths off CPUs
+# without FEAT_ASIMDHP has to stay a runtime guard. See `src/ops/capability.rs`.
 ggml-f16-dot-parity = []
 vulkan = ["dep:ash", "dep:raw-window-handle"]
 wgpu = ["dep:wgpu"]

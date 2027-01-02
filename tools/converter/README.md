@@ -16,6 +16,7 @@ converter/
 ├── edge0/        ← Edge0-35B MLX-affine 转换器、反量化与测试
 ├── flung/        ← FLUNG-8B 官方 safetensors → BF16/Q4 GGUF 转换器和测试
 ├── gliner/       ← GLiNER 转换器和测试
+├── minimax_h3/  ← MiniMax-H3 FL2VA、Ref2VA 分片 GGUF 转换器和测试
 ├── minimind/     ← MiniMind-3 safetensors → `qwen3`/`qwen3moe`、MiniMind2-MoE `.pth` → `minimind2moe` 转换器和测试
 ├── neohorse/     ← NeoHorse 转换器和测试
 ├── ovisocr3/     ← OvisOCR3 Qwen3.5 主模型/mmproj 转换器和测试
@@ -45,6 +46,7 @@ converter/
 | `edge0/mlx_affine.py` | MLX-affine 反量化（与 `MlxAffineKernel::decode_row` 对齐） |
 | `flung/convert.py` | [FLUNG-8B](flung/README.md)：官方 287 张量 BF16 safetensors → 自包含 GGUF；`--type bf16/q4_0/q4_k/q4_k_mixed`，嵌入 config/tokenizer，按张量流式写入 |
 | `kreflux_reward/convert.py` | [Kreflux-Reward-9B](../oracle/kreflux_reward/README.md)：427 张量 Qwen3.5 标量 reward 检查点 → BF16/F16/F32/Q8_0/Q4_K/Q5_K/Q6_K GGUF；显式关闭无张量的 MTP，保留 NFC 与 scalar-reward 路由元数据 |
+| `minimax_h3/convert.py` | [MiniMax-H3](minimax_h3/README.md) 按 `--variant fl2va` 或 `--variant ref2va` 选择分区。支持 9 种 `--format`，每个分区导出 27 片，相同精度可共享第 14 至 27 片。 |
 | `minimind/convert_minimind3.py` | [MiniMind-3 dense/MoE](minimind/README.md)：官方 safetensors → `qwen3`/`qwen3moe`；支持 `--quant f16/f32/bf16/q8_0/q4_0`，校验 Q/K norm、routed expert、tied `lm_head`、tokenizer 和全部形状；K-quant 因 2432 行宽不支持 |
 | `minimind/convert_minimind2moe.py` | [MiniMind2-MoE](minimind/README.md)：`.pth` → `minimind2moe`；支持 `--quant f16/f32/bf16/q8_0/q4_0`，校验 routed/shared expert、tied `lm_head` 和 tokenizer；K-quant 因 640/1728 行宽不支持 |
 | `neohorse/convert_neohorse.py` | 使用固定 llama.cpp 版本导出 |

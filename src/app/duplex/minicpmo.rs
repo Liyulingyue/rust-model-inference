@@ -158,7 +158,7 @@ fn listen(
     let mut frame = 0;
     let mut id = 0;
     let mut active = false;
-    let mut text = engine.llm.tokenizer.streaming_decoder(false);
+    let mut text = engine.llm.tokenizer().streaming_decoder(false);
     while let Some(input) = mic.blocking_recv() {
         if out.tx.is_closed() {
             break;
@@ -179,7 +179,7 @@ fn listen(
         };
         if !active {
             id += 1;
-            text = engine.llm.tokenizer.streaming_decoder(false);
+            text = engine.llm.tokenizer().streaming_decoder(false);
             out.send(json!({"type":"response.created","response_id":id}))?;
         }
         active = !chunk.end;
@@ -192,7 +192,7 @@ fn listen(
         }
         if chunk.end {
             delta.push_str(&text.finish());
-            text = engine.llm.tokenizer.streaming_decoder(false);
+            text = engine.llm.tokenizer().streaming_decoder(false);
         }
         if !delta.is_empty() {
             out.send(json!({"type":"response.text.delta","response_id":id,"delta":delta}))?;
@@ -229,10 +229,14 @@ fn render(
 ) -> Result<(), String> {
     let _scope = engine.compute.enter_legacy_scope();
     let mut talker = Talker::new(&engine.speech, cfg.seed)?;
+    let voice_reference = cfg
+        .reference
+        .as_deref()
+        .filter(|_| engine.speech.reference.is_some());
     #[cfg(feature = "vulkan")]
     let mut template = engine
         .speech
-        .prepare_voice(cfg.reference.as_deref(), &|| out.tx.is_closed())?;
+        .prepare_voice(voice_reference, &|| out.tx.is_closed())?;
     #[cfg(not(feature = "vulkan"))]
     let mut template = None;
     let mut stream = None;
@@ -252,12 +256,13 @@ fn render(
                 template = Some(
                     engine
                         .speech
-                        .voice(cfg.reference.as_deref(), &|| out.tx.is_closed())?,
+                        .voice(voice_reference, &|| out.tx.is_closed())?,
                 );
             }
             stream = template
                 .clone()
-                .map(|v| v.stream(&engine.speech, cfg.seed.wrapping_add(id - 1)));
+                .map(|v| v.stream(&engine.speech, cfg.seed.wrapping_add(id - 1)))
+                .transpose()?;
         }
         let result = chunk.render(
             &mut talker,
@@ -392,7 +397,9 @@ async fn drive(
                         return Err("Temperatures must be in [0,2]".into());
                     }
                     if let Some(encoded) = reference_audio {
-                        if engine.speech.reference.is_none() {
+                        if engine.speech.reference.is_none()
+                            && engine.version() != crate::models::minicpmo::Version::V55
+                        {
                             return Err("Voice cloning requires reference.gguf".into());
                         }
                         cfg.reference = Some(

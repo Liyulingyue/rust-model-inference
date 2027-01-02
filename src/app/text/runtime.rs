@@ -244,6 +244,11 @@ pub(crate) fn media_capabilities_for(
 /// text path does not already do.
 fn vulkan_allows_images(arch: &str) -> bool {
     crate::compute::ComputePolicy::supports_vision(arch)
+        // The text runtimes that are not in the arch list above register their
+        // media path in the template registry, and that registry is the only
+        // place that knows it. The gate lives here rather than in
+        // `src/compute/`, which knows nothing about the model layer.
+        || crate::models::template_text::supports_media(arch)
 }
 
 /// The targets that supply the layer captures the DSpark verification needs.
@@ -385,7 +390,12 @@ pub(crate) fn build_text_runtime_with_media(
     }
     let _scope = policy.enter_legacy_scope();
     let inner: Box<dyn TextRuntime> = if omni {
-        Box::new(crate::models::minicpmo::runtime::Runtime::new(options)?)
+        match crate::models::minicpmo::version(options.source.as_ref()) {
+            Some(crate::models::minicpmo::Version::V55) => {
+                Box::new(crate::models::minicpmo::runtime55::Runtime::new(options)?)
+            }
+            _ => Box::new(crate::models::minicpmo::runtime::Runtime::new(options)?),
+        }
     } else if crate::app::text::uses_llama_trunk(arch) {
         Box::new(LlamaTextRuntime::new(options)?)
     } else if matches!(

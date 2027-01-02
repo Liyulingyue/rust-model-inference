@@ -184,6 +184,15 @@ Inkling 2 uses the default projection, softmax, and attention arithmetic. BF16 p
 | CPU vs llama.cpp, IQ4_NL-16GB F32 KV, 1,281-token prompt | 0/2 | 1/2 | 7.182% | 0.021845 |
 | Strict MoltenVK vs CPU, capital prompt for all three GGUFs and both KV formats | 36/36 | 36/36 | `1.4720e-7` | `3.1446e-12` |
 
+The first row was measured before the three shared contracts described below
+changed, so it describes the runtime as it was then; the re-measurement in the
+next section gives the before/after for the same 108-step matrix (three GGUFs,
+F32 and F16 KV, six steps per prompt) on the NVIDIA shared-memory machine, and
+the M3 Max figures for the current runtime were not re-taken. The two rows are
+not directly comparable: the M3 Max reference builds ran with Accelerate, while
+the NVIDIA ones were built with the CPU backend only, so the reference logits
+themselves differ.
+
 In the reference diagnosis, a normalized FFN input difference of about `1.42e-7` relative L2 moved one Q8_0 activation code from −30 to −31. Expert routing can amplify that rounding change across repeated visits. The ARM-specific arithmetic at `fcdaedda5` passed 108/108 short steps and both sliding-window steps on the M3 Max. The pinned replay and tensor traces retain that diagnosis for comparison with the default path.
 
 CLI, JSON HTTP, SSE, and context overflow passed all 18 weight, KV, and compute-policy combinations. Single and grouped JEV passed all nine F32 combinations. With F32 KV and CPU, all three GGUFs answered Paris and 8 and attributed the blue sky to atmospheric scattering. The IQ4_NL-16GB tool fixture returned a tool call through JSON and SSE and used its result in the next turn. With the ICD disabled, strict Vulkan reported a missing device and Auto passed generation, SSE, and overflow on CPU.
@@ -191,6 +200,25 @@ CLI, JSON HTTP, SSE, and context overflow passed all 18 weight, KV, and compute-
 The library run had 2,154 passes, 306 ignored, and the same seven failures as the local baseline. Rustfmt and the Vulkan/parity-trace all-targets check passed. The GGUF replay and performance figures cover Apple ARM64.
 
 With UD-Q8_K_XL and F32 KV, the five-token capital prompt and six fixed output steps took 4.522 s on pinned llama.cpp CPU, 2.872 s on Rust CPU, and 3.154 s with MoltenVK output projection. The earlier Rust CPU path took 4.553 s in the same comparison. These are four-run medians after warmup on M3 Max with eight inference threads and other local workloads active.
+
+### Shared-runtime re-measurement on the NVIDIA shared-memory machine
+
+The Majorana 1 conversion changes three contracts that this runtime shares with every Inkling 2 model: the head clipping denominator (no epsilon, `max(norm, threshold)`), the SiTU and softcap scales (the reference multiplies by `1 / beta`, `1 / lb`, and `1 / cap`), and the F32 router reduction (ggml's four-accumulator `ggml_vec_dot_f32` order). The legacy `inkling2` file has BF16 dense weights, so its projections move with them, and the two `inkling2_loop` files move with the clip and router changes.
+
+The re-measurement ran on the NVIDIA shared-memory machine (aarch64 Linux, 121 GiB RAM, 20 cores). The references are the ones this record already pins: unslothai/llama.cpp `d4914d3e0220` for the legacy file and ggml-org/llama.cpp `29b52d398b29` for the two loop files, each built from that commit with the CPU backend only. The matrix is the short suite -- `The capital of France is`, `The atomic number of oxygen is`, and `请用一句话解释为什么白天的天空通常是蓝色的。`, six reference-driven steps each, F32 and F16 KV, so 36 steps per file. Both sides ran on this host against the same captures: "before" is the runtime without those three contracts, "after" is the runtime with them. The gates are relative L2 ≤ 0.02 and KL ≤ 0.01.
+
+| File (architecture) | Side | Numeric steps passed | Greedy IDs matched | Peak relative L2 | Mean relative L2 | Peak KL |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `LuceLoop-26B-Fast-IQ4_NL-16GB.gguf` (`inkling2_loop`) | before | 12/36 | 34/36 | 7.909% | 2.788% | 0.024138 |
+| `LuceLoop-26B-Fast-IQ4_NL-16GB.gguf` (`inkling2_loop`) | after | 15/36 | 35/36 | 7.871% | 2.632% | 0.021764 |
+| `LuceLoop-26B-Fast-IQ4_NL.gguf` (`inkling2_loop`) | before | 13/36 | 34/36 | 7.227% | 2.481% | 0.010428 |
+| `LuceLoop-26B-Fast-IQ4_NL.gguf` (`inkling2_loop`) | after | 14/36 | 35/36 | 5.639% | 2.386% | 0.005855 |
+| `LuceLoop-26B-Fast-UD-Q8_K_XL.gguf` (`inkling2`) | before | 19/36 | 36/36 | 5.229% | 2.040% | 0.004614 |
+| `LuceLoop-26B-Fast-UD-Q8_K_XL.gguf` (`inkling2`) | after | 20/36 | 36/36 | 5.230% | 2.143% | 0.003817 |
+
+Over the 108 steps per side the numeric gate goes from 44 to 49 and the greedy IDs from 104 to 106, so the shared contracts move the family towards the reference and the legacy file is not the loser. A repeat run reproduced the logits bit for bit, so the differences come from the contracts and not from run-to-run noise.
+
+The per-step number is not a stable metric at this level: the reference margin at the third step of the capital prompt is 0.20, and one ULP in the router can flip an expert selection, which moves that step's relative L2 by a factor of two. Each of the three contracts moves the per-step pattern on its own -- reverting any one of them produces a third pattern again -- so single steps and single prompts cannot rank the variants. The 36-step matrix per file is the smallest unit that says anything.
 
 ## Coverage and remaining work
 

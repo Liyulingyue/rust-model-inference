@@ -255,7 +255,7 @@ Oracle 32+32 image ubatch 下存在两行 PLE hash 差异；单一 64 行 image 
 
 ## aarch64 + NVIDIA：设备路由专家、设备注意力与设备 recurrent 层（2026-12-11）
 
-同一台机器（aarch64 20 核，NVIDIA GB10 统一内存，91.3 GB 单一 heap，compute family 16 条
+同一台机器（aarch64 20 核，NVIDIA 共享内存机器，91.3 GB 单一 heap，compute family 16 条
 queue），Qwen4-35B-A3B 官方 FP8 → Q8_0（41 层，10 层稠密注意力 + 31 层 GDN）。
 
 ### 设备路由专家（`RMI_QWEN4_VULKAN_MOE=1`）

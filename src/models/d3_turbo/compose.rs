@@ -1,5 +1,5 @@
 //! The checkpoint's System One renderer and spatial readout, kept out of app I/O.
-use super::{decoder, python_json};
+use super::{decoder, python_json, Profile};
 use serde_json::{json, Map, Value};
 
 const BINS: usize = 128;
@@ -19,6 +19,15 @@ fn truth(v: &Value) -> bool {
         Value::Array(a) => !a.is_empty(),
         Value::Object(o) => !o.is_empty(),
         Value::Number(n) => n.as_f64() != Some(0.),
+    }
+}
+
+pub(super) fn mentions(value: &Value, refs: &[String]) -> bool {
+    match value {
+        Value::String(text) => refs.iter().any(|reference| text.contains(reference)),
+        Value::Array(values) => values.iter().any(|value| mentions(value, refs)),
+        Value::Object(values) => values.values().any(|value| mentions(value, refs)),
+        _ => false,
     }
 }
 
@@ -195,8 +204,11 @@ pub(super) fn prompt(
     n_videos: usize,
     assets: &Map<String, Value>,
     refs: &[String],
+    profile: Profile,
 ) -> Result<Prompt, String> {
-    if question["type"] == "score" && (n_front > 0 || n_videos > 0 || !assets.is_empty()) {
+    if question["type"] == "score"
+        && (!assets.is_empty() || (!profile.allows_score_media() && (n_front > 0 || n_videos > 0)))
+    {
         return Err("score questions take no images here".into());
     }
     let spatial = question["type"] == "box" || question["type"] == "track";
@@ -425,11 +437,61 @@ mod tests {
                 images,
                 videos,
                 assets,
-                &references(assets).unwrap()
+                &references(assets).unwrap(),
+                Profile::Turbo,
             )
             .is_err());
         }
-        assert!(prompt(&json!("state"), &question, &codes, 0, 0, &Map::new(), &[]).is_ok());
+        assert!(prompt(
+            &json!("state"),
+            &question,
+            &codes,
+            0,
+            0,
+            &Map::new(),
+            &[],
+            Profile::Turbo
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn nano_score_media_matches_the_runtime_contract() {
+        let question = json!({"type":"score","criteria":["bad","good"]});
+        let codes = vec!["A".into(), "B".into()];
+        assert!(prompt(
+            &json!("state"),
+            &question,
+            &codes,
+            1,
+            1,
+            &Map::new(),
+            &[],
+            Profile::Nano,
+        )
+        .is_ok());
+        let assets = json!({"@x":"x.png"});
+        let assets = assets.as_object().unwrap();
+        assert!(prompt(
+            &json!("state"),
+            &question,
+            &codes,
+            0,
+            0,
+            assets,
+            &references(assets).unwrap(),
+            Profile::Nano,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn asset_mentions_scan_values_not_object_keys() {
+        let refs = vec!["@x".to_owned()];
+        assert!(mentions(&json!({"a": ["text @x"]}), &refs));
+        assert!(mentions(&json!("prefix @x suffix"), &refs));
+        assert!(!mentions(&json!({"@x": "unrelated"}), &refs));
+        assert!(!mentions(&json!(3), &refs));
     }
 
     #[test]
@@ -448,6 +510,7 @@ mod tests {
                 case["videos"].as_u64().unwrap_or(0) as usize,
                 assets,
                 &references(assets).unwrap(),
+                Profile::Turbo,
             )
             .unwrap();
             assert_eq!(json!(p.content), case["content"]);

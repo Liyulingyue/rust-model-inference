@@ -153,8 +153,9 @@ jobs:
     # knew, because nothing had run them since they were written. The list
     # is frozen in `scripts/ci-python-suite.sh`.
     #
-    # Re-measured 2027-01-01: `tools/` holds 133 test files and the script
-    # covers all 133 of them. `scripts/tools_test_audit.py --check` is the
+    # Re-measured 2027-01-02 (D3.1 Nano follow-up, MiniMax-H3 and Majorana 1):
+    # `tools/` holds 139 test files and the script
+    # covers all 139 of them. `scripts/tools_test_audit.py --check` is the
     # gate that keeps it that way: a new test file under `tools/` that
     # nobody adds to the list would otherwise never run.
     #
@@ -310,6 +311,33 @@ jobs:
       - name: The architecture registry matches the code
         run: python3 scripts/arch_audit.py --check
 
+  simd-guard-audit:
+    name: SIMD guard audit
+    # A function that carries `#[target_feature(enable = ...)]` may run
+    # instructions the baseline does not have, so the guard in front of it
+    # has to prove the CPU really has those extensions -- and the guard has
+    # to be a *runtime* check, because an architecture does not imply an
+    # extension (ARMv8-A has NEON but no half-precision arithmetic).
+    #
+    # Two SIGILLs came out of breaking that:
+    #
+    # * #548 -- `ops/dot.rs` guarded the half-precision dot with
+    #   `is_aarch64_feature_detected!("fp16")`, a macro that expands to
+    #   `true` once the feature is on at compile time, and enabling it is
+    #   what the `fmla .8h` assembly needs to be assembled at all. A
+    #   Kirin 970 (ARMv8.0, no FEAT_ASIMDHP) died on the first `fmla`.
+    # * `ops/float.rs` -- the F16 conversion kernel declared `avx2 + f16c`
+    #   while the guard only checked `has_f16c()`, and the compiler put
+    #   `vbroadcastss ymm` (AVX2) into it. An x86 CPU with F16C and no
+    #   AVX2 would take that path and die the same way.
+    #
+    # The script reads the source tree as text: no toolchain, no build.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Every SIMD guard proves the features its kernel declares
+        run: python3 scripts/simd_guard_audit.py --check
+
   doc-claim-audit:
     name: document claims audit
     # The documents quote a lot of facts about the tree: how many lines a
@@ -392,6 +420,31 @@ jobs:
       - name: The oracle builders use the shared scalar switch
         run: python3 scripts/oracle_scalar_audit.py --check
 
+  msrv:
+    name: MSRV build
+    # `Cargo.toml` declares `rust-version`, and nothing ever checked that
+    # number against reality: it said 1.85 while the crate needed 1.87 (its
+    # own code, `is_multiple_of`), 1.88 (the dependency set, `icu_* 2.3`)
+    # and 1.89 (the AVX-512 and AMX intrinsics, which were unstable before
+    # that -- 238 `E0658` errors on 1.88). A consumer on an old toolchain
+    # therefore got hundreds of confusing errors instead of cargo's
+    # "requires rustc 1.89", and the published 0.1.0 carries exactly that
+    # wrong number.
+    #
+    # This job builds the crate with precisely the declared version, so the
+    # declaration cannot drift away from the code again: changing
+    # `rust-version` means changing the toolchain below in the same commit.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # The version is spelled out here instead of being taken from the
+      # toolchain action's tag, so it can be compared with `Cargo.toml` by
+      # eye.
+      - name: Install the declared minimum toolchain
+        run: rustup toolchain install 1.89.0 --profile minimal
+      - name: Build the crate with the declared minimum version
+        run: cargo +1.89.0 check --locked --all-targets
+
   x86:
     name: x86 dispatch regressions
     # Ubuntu 26.04's loader requires F16C; this job also runs with it masked.
@@ -417,6 +470,9 @@ jobs:
       - run: 'cargo test --locked --lib ops::math::exp::'
       - run: 'cargo test --locked --lib ops::kernel::q8_0::'
       - run: 'cargo test --locked --lib ops::kernel::q4_0::'
+      # The BF16 wide-accumulation kernel has an AVX2 path that must stay
+      # bit-identical to the scalar dot_wide reference.
+      - run: 'cargo test --locked --lib ops::kernel::bf16::'
       # The K-quant kernels implement the shared order (the integers first,
       # then one multiply-add per super-block -- see
       # `src/ops/quant/kquant_i32_first.rs`). The AVX2 half of that contract
@@ -564,6 +620,13 @@ jobs:
     # extension, and `RMI_REQUIRE_DOTPROD` turns "the emulator cannot run
     # the kernels" into a failed job instead of a job that quietly tests
     # nothing.
+    #
+    # `-fp16,-fhm` are off for the same reason: those two turn the std
+    # feature macros into a constant `true`, and the half-precision paths
+    # must be guarded by a *runtime* check (the CPU may have no half
+    # precision at all -- a Kirin 970, for instance). The assembly that
+    # needs them carries its own `#[target_feature]`, so the crate builds
+    # without them; see `src/ops/capability.rs`.
     runs-on: ubuntu-24.04
     env:
       CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
@@ -589,15 +652,28 @@ jobs:
       - name: Cross-compile the aarch64 path
         run: |
           rustup target add aarch64-unknown-linux-gnu
-          RUSTFLAGS="-C target-cpu=neoverse-n1 -C target-feature=-dotprod,+fhm" \
+          RUSTFLAGS="-C target-cpu=neoverse-n1 -C target-feature=-dotprod,-fp16,-fhm" \
             cargo check --locked --target aarch64-unknown-linux-gnu --lib
+      # The half-precision assembly needs LLVM's `fullfp16` / `fp16fml`, so
+      # the crate used to be unbuildable for aarch64 unless the consumer
+      # passed `-C target-feature=+fp16` -- and that flag is what turned the
+      # runtime guard into a constant `true` (SIGILL on a CPU without
+      # half-precision arithmetic). The assembly now carries its own
+      # `#[target_feature]`, so a build with no FP16 flag has to work.
+      #
+      # This has to be a *build*, not a `check`: `check` never runs the
+      # assembler, so it cannot see an instruction the target does not have.
+      - name: Build the aarch64 path without any FP16 flag
+        run: |
+          RUSTFLAGS="-C target-cpu=generic" \
+            cargo build --locked --target aarch64-unknown-linux-gnu --lib
       # The Vulkan feature has aarch64-only code (the F16 attention dot picks
       # its reduction mode at runtime from the host ISA: mode 2 on aarch64
       # NEON, mode 8 on x86 AVX2). Without this the aarch64 build of the
       # device path never reaches the compiler.
       - name: Cross-compile the aarch64 Vulkan path
         run: |
-          RUSTFLAGS="-C target-cpu=neoverse-n1 -C target-feature=-dotprod,+fhm" \
+          RUSTFLAGS="-C target-cpu=neoverse-n1 -C target-feature=-dotprod,-fp16,-fhm" \
             cargo check --locked --features vulkan --target aarch64-unknown-linux-gnu --lib
       - name: Run the aarch64 NEON tests under QEMU
         run: |
@@ -607,7 +683,7 @@ jobs:
           # The link has to go through the cross gcc: the host `cc` hands the
           # aarch64 objects to an x86 linker, which cannot place them.
           if ! CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
-            RUSTFLAGS="-C target-cpu=neoverse-n1 -C target-feature=-dotprod,+fhm" \
+            RUSTFLAGS="-C target-cpu=neoverse-n1 -C target-feature=-dotprod,-fp16,-fhm" \
             cargo test --locked --target aarch64-unknown-linux-gnu --lib --no-run --message-format=json > target/aarch64-test-build.jsonl; then
             jq -r 'select(.message?.level == "error") | .message.rendered' target/aarch64-test-build.jsonl || true
             exit 1
@@ -920,6 +996,7 @@ jobs:
           export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
           test -n "$VK_DRIVER_FILES"
           cargo test --locked --features vulkan --lib silu_approximate_saturates_at_exp_of_80_on_the_device -- --ignored --test-threads=1
+          cargo test --locked --features vulkan --lib packed_swiglu_matches_separate_projections_in_one_submission -- --ignored --test-threads=1
       # A host read has to work while the caller holds the submission lock:
       # the lock is not reentrant, so the staged read used to deadlock the
       # process (it hung with no error). The second test is the safety net:

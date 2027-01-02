@@ -464,19 +464,48 @@ impl<'a> super::weights::HybridTrunk<'a> {
             let qwen35moe_input = qwen35moe.map(|_| ffn_input.to_vec());
             self.forward_ffn_parallel(layer, ffn_input, n_tokens, scratch, pool, edge0);
             if let (Some((moe, cfg)), Some(input)) = (qwen35moe, &qwen35moe_input) {
-                for token in 0..n_tokens {
-                    let offset = token * n_embd;
-                    super::moe::forward_qwen35moe_token(
+                if !crate::ops::gpu_matmul_active()
+                    && !crate::ops::kernel::f32_activations()
+                    && !self.config.reference_arithmetic()
+                    && !crate::ops::scalar_mode()
+                {
+                    let super::scratch::Qwen35Scratchpad {
+                        buf,
+                        prepared,
+                        moe: moe_scratch,
+                        ..
+                    } = scratch;
+                    let moe_scratch = moe_scratch
+                        .as_mut()
+                        .ok_or("qwen35moe scratch is not initialized")?;
+                    super::moe::forward_qwen35moe_batch(
                         moe,
                         cfg,
                         cfg.weights_scale,
-                        &input[offset..offset + n_embd],
-                        &mut scratch.buf[offset..offset + n_embd],
-                        &mut scratch.prepared,
+                        input,
+                        n_tokens,
+                        &mut buf[..n_tokens * n_embd],
+                        prepared,
+                        moe_scratch,
                         pool,
                         il,
-                        base_position.unwrap_or(0) + token,
+                        base_position.unwrap_or(0),
                     )?;
+                } else {
+                    for token in 0..n_tokens {
+                        let offset = token * n_embd;
+                        super::moe::forward_qwen35moe_token(
+                            moe,
+                            cfg,
+                            cfg.weights_scale,
+                            &input[offset..offset + n_embd],
+                            &mut scratch.buf[offset..offset + n_embd],
+                            &mut scratch.prepared,
+                            pool,
+                            il,
+                            base_position.unwrap_or(0) + token,
+                        )?;
+                    }
                 }
             }
             if let Some(moe) = edge0_moe.map(|layers| &layers[il]) {

@@ -7764,7 +7764,6 @@ plain offset）。
 ⇒ ⇒ **再加两条从第三件事里长出来的**：④ **「单跑通过」不等于「没问题」** ⇒ 随机崩的 bug
 要用**整套跑**才抓得到；⑤ **文档里的断言要有一条测试钉着**，否则它会悄悄变成假的
 （第四条就是这样变假的）。
-
 ### 4.111 卷积的第四轮：tile 的**通道数**是唯一的杠杆 —— 最后一层卷积的 21 倍白算
 
 接着 §4.108 / §4.109 把卷积 kernel 的分解扫完。**这一轮有加速**（一处），其余全是负路，
@@ -8127,7 +8126,7 @@ roadmap 上那条（2026-12-13 记）说：`z_image::dit` 的
 `gpu_interleaved_qk_norm_rope_matches_the_host_chain` 在 Intel 核显上真跑了并差 1 ULP，
 而它在 CI 上**每次都走「跳过」分支**（`context.is_software_icd()`，CI 的 vulkan job
 强制 lavapipe），所以既没定位过来源，也没在 CI 上真正执行过；`VULKAN.md` 里「生产规模下
-与 host 逐位一致」那句也只在作者的 NVIDIA L20 上成立过。
+与 host 逐位一致」那句也只在作者的 NVIDIA Ada Lovelace 架构机器上成立过。
 
 ⇒ ⇒ **根因**：**设备的 `sqrt` 不保证正确舍入** —— SPIR-V / Vulkan 不要求它，Intel 驱动上
 它比正确舍入低 1–2 ULP；host 侧用的是硬件正确舍入的 `sqrt`。`f32_norm.glsl` 的
@@ -8135,7 +8134,7 @@ roadmap 上那条（2026-12-13 记）说：`z_image::dit` 的
 `fma` 与除法的舍入（除法允许约 2.5 ULP），修正项本身会带进偏差。实测倒数 RMS
 `scale` 比 host 大 1 ULP，乘进归一化值后再经旋转的 `a*cos - b*sin` 相消，小的绝对误差
 在小输出上变成「好几个 ULP」。
-⇒ ⇒ **这不是 Intel 核显一家的事**（2026-01-01 在 NVIDIA GB10 上复核，见 §4.120）：
+⇒ ⇒ **这不是 Intel 核显一家的事**（2026-01-01 在 NVIDIA 共享内存机器上复核，见 §4.120）：
 **NVIDIA 的 `sqrt` 同样不是正确舍入的**，而 llvmpipe（lavapipe）的**是** ⇒ ⇒ 于是
 「加一次 Newton 修正 + 精确除法」在 NVIDIA 上恰好复现 host 的
 `1.0f32 / (mean_sq + eps).sqrt()`，在 lavapipe 上反而偏离（`worst = 3.354` 步）。
@@ -8178,13 +8177,13 @@ CI 上永远是绿的，等于没有门；缩小形状的等价夹具才是让 C
 （`QK_NORM_EPSILON_STEPS` 与两条守卫）、`.github/workflows/ci.yml`（vulkan job）、
 `docs/develop/VULKAN.md`。 复核与更正见 §4.120。
 
-### 4.120 在 NVIDIA GB10 上复核 Z-Image 的 Q/K norm：守卫逐位、整链 40.7 s，而共享实现的「精确除法」是纯代价
+### 4.120 在 NVIDIA 共享内存机器上复核 Z-Image 的 Q/K norm：守卫逐位、整链 40.7 s，而共享实现的「精确除法」是纯代价
 
 §4.119 那条 TODO（「Q/K norm 着色器统一后需要在大算力机器上跑一遍 Z-Image」）在
-2026-01-01 于 NVIDIA GB10（aarch64）上复核完，三项待办都做了，另外**查出 §4.119 自己
+2026-01-01 于 NVIDIA 共享内存机器（aarch64）上复核完，三项待办都做了，另外**查出 §4.119 自己
 记错了两处**。
 
-**设备**：NVIDIA GB10（驱动侧 `sqrt` 不正确舍入）+ lavapipe（LLVM 20.1.2，`sqrt` 正确
+**设备**：NVIDIA 共享内存机器（驱动侧 `sqrt` 不正确舍入）+ lavapipe（LLVM 20.1.2，`sqrt` 正确
 舍入）；权重 `models/z-image-gguf/`（`z-image-turbo-q8_0.gguf` 7.2 GB、
 `qwen3_4b_f32-q8_0.gguf` 4.3 GB、`pig_flux_vae_fp32-f16.gguf` 168 MB）。
 
@@ -8223,7 +8222,7 @@ max abs 148、luma 相关 **0.9885**、逐像素相等的像素 2.55%、差 ≤ 
 
 **④ 「精确除法」在这里的精度收益是零**。把倒数链换成四种写法，同一夹具、同一守卫：
 
-| 倒数链 | NVIDIA GB10 | lavapipe |
+| 倒数链 | NVIDIA 共享内存机器 | lavapipe |
 | --- | --- | --- |
 | `sqrt` + Newton + 精确除法（分支原状态） | **逐位** | 3.354 步 |
 | `sqrt` + Newton + 硬件除法 | **逐位** | 3.354 步 |
@@ -8278,3 +8277,222 @@ lavapipe 上给出**相反**的匹配 ⇒ ⇒ 守卫的容差要按「误差的�
 **关联**：`shaders/glsl/qk_norm_common.glsl`（两条倒数链）、`src/models/diffusion/z_image/dit.rs`
 （两条守卫、`QK_NORM_EPSILON_STEPS`）、§4.119、`docs/usage/z-image.md`（GPU 与 CPU 的
 PSNR 基线）、`docs/develop/VULKAN.md`。
+
+### 4.121 Kandinsky ImageSR 的两条旧 TODO 结案：投影复核不做全量 CPU 对照，v1.2 真实权重矩阵补齐
+
+**TODO-092（设备投影 stale 检查）结案：不启用全量 CPU 投影复核。** ImageSR 每个 tile
+约 12k 次设备投影，共享的 `enable_device_check()` 会把全部 BF16 投影在 CPU 上重算
+一遍，代价翻倍；该 helper 也不覆盖 Q8_0/Q4_K 等量化权重，开了它也保护不到量化档。
+strict Vulkan 的投影正确性改由同权重验证矩阵（真实权重阶段指标 + 最终 PNG 门限）
+背书，attention 仍保留 sampled CPU 检查。理由写在 `Model::upscale` 构造 executor 的
+注释里。
+
+**TODO-093（ComputePool chunk helper 测试面不足）结案。** `for_each_chunk_mut` 已有
+pool 宽度、partial chunk、顺序的单元测试；`Norm` / `Conv` / `upsample` 有 1/3/8 线程
+逐位一致测试。真实权重 v1.2.0 矩阵在 Apple M4 上补齐：released BF16 的 ×2
+CPU/Auto/strict Vulkan 与 Q8_0 的 ×2 Auto/strict Vulkan 均含 CLI/HTTP，BF16 Auto 另含
+×1 与 ×4 双 tile；CLI/HTTP 解码 RGB 一致。证据与诊断限制在
+`tools/oracle/kandinsky-imagesr/validation.md`。
+
+**同一次 review 定下的共享算子口径**：
+
+* `src/ops/kernel/bf16/neon.rs` 的 4×4 微内核只改 token 间复用与寄存器布局，每行
+  仍保持原来的向量累加顺序 ⇒ 对 LongCat 等直调调用方位级不变；
+* `shaders/glsl/float_matmul_tiled.glsl` 的 64-token × 64-column tile 只改 staging
+  与 barrier，归约轴没变 ⇒ z-image / tessera / ERNIE-Image 的结果不变；该 tile 的
+  16 KiB 共享内存正好是 Vulkan 1.1 的下限，因此把 `FLOAT_MATMUL_TILED` 纳入
+  `operator_workgroup_bytes`，报告更小共享内存的设备拿占位管线、记录器返回
+  `UnsupportedShape` 走 CPU 回退；
+* `src/vulkan/weight_transpose.rs` 的 typed 转置只改写回粒度（8 字节打包），输出
+  字节与旧实现一致；
+* 本 PR 不再新增单独的 Q8_0 tiled kernel：main 的 64×128 `q4_k_weight_only_tiled`
+  已同时解码 Q4_K/Q5_K/Q6_K/Q8_0，ImageSR 改为调用 `enable_tiled_q8_and_k`；
+  `OPERATOR_SHADERS` 里只追加 `attention_online_compact`（仅 ImageSR 全注意力在
+  32 KiB 设备上启用，其它模型不受影响）；
+* VAE GroupNorm 的并行 + BF16 舍入变体移进共享 `ops::nn::group_norm_ncthw_parallel`，
+  模型层不再复制 GroupNorm 数学。
+
+**教训**：共享算子「逐位不变」不能只靠读码断言——要么有等价的直接测试，要么在
+`validation.md` 写出调用方与对照证据；多模型共用的 tile 大小变化要连带检查包含
+同一 `.glsl` 的其它 shader（这里 `f16_weight_only_tiled` 也被同一 include 改到）。
+### 4.122 aarch64 的半精度门被编译期开关短路了：`is_aarch64_feature_detected!` 在 `+fp16` 下恒为 `true`
+
+**现象**（#548，华为 P10 / Kirin 970 / Android 9 报告）：`KvFormat::F16` 一发消息就
+SIGILL（`ILL_ILLOPC`），`KvFormat::F32` 正常输出 ⇒ ⇒ 崩的不是模型也不是 prompt，是
+**KV cache 的精度**。
+
+⇒ ⇒ **根因**：`ops::dot` 里那两条手写汇编（`fmla .8h` 与 `fmlal`）**必须**靠编译期
+特性才编得出来（LLVM 的 `fullfp16` / `fp16fml`），而守它们的那道门用的是
+`std::arch::is_aarch64_feature_detected!` —— 那个宏在特性于编译期已启用时**展开成
+`true`**（std 文档原话：「When the feature is known to be enabled at compile time
+(e.g. via `-Ctarget-feature`) the macro expands to `true`」）。
+
+⇒ ⇒ 于是这条链闭合了：**消费者为了让 crate 编得出来而加 `-C target-feature=+fp16`
+⇒ 探测被短路成恒真 ⇒ 没有任何 CPU 特征检查能拦住它 ⇒ 在没有半精度算术的 CPU 上
+（Kirin 970 的 A53/A72）第一条 `fmla` 就是 SIGILL**。⇒ ⇒ **「不支持就退回标量」那道
+保护，恰好在需要它的那种构建下形同虚设。**
+
+**实测确认**（本机交叉编译到 aarch64，看生成码）：`+fp16` 下 `is_aarch64_feature_detected!("fp16")`
+编译出来就是常量 `1`；`+fhm` 下 `"fhm"` 同理；而 `+dotprod` 没有这个毛病（编译期没开
+它，宏仍是运行期检查）⇒ ⇒ **这不是「探测写错了」，是「探测和它要守的东西被同一个开关
+绑在一起」**。
+
+⇒ ⇒ **修法分两层，第二层是第一层的前提**：
+
+① **探测不再依赖编译期** —— 新模块 `src/ops/capability.rs` 直接读 `AT_HWCAP`（内核给的
+答案，任何编译期开关都改不了它）：`fphp`（FEAT_FP16）、`asimdhp`（FEAT_ASIMDHP）、
+`asimdfhm`（FEAT_ASIMDFHM）；`getauxval` 拿不到时退回读 `/proc/cpuinfo` 的 `Features`
+行，再拿不到就回答「没有」（走标量）。Apple silicon 全都有这三样（ARMv8.5-A），直接答
+「有」；FreeBSD / OpenBSD / Windows 保留 std 的探测，但**只在编译期开关没开的时候**（开了
+那个宏就是常量，不能当证据）。
+
+② **汇编不再要求整包开开关** —— 两条汇编各自带 `#[target_feature(enable = "fp16")]` /
+`#[target_feature(enable = "fhm")]` ⇒ ⇒ **这个 crate 在 aarch64 上不需要任何 FP16 编译
+开关就能编出来**（改之前 `cargo build --target aarch64-unknown-linux-gnu --lib` 直接报
+`instruction requires: fp16fml`；改之后同一个命令通过，`+fp16`、CI 的
+`target-cpu=neoverse-n1 +fhm`、以及报告者那套 `+fp16` 三种配置都通过）。⇒ ⇒ 这一步让
+「没人被迫加 `+fp16`」成为可能，① 那道门才重新变成**运行期**的门。
+
+⇒ ⇒ **顺带更正一条**：issue 里那张「波及面」表把 `vcvt`（f16 ↔ f32 转换）也算成需要
+FEAT_ASIMDHP —— **不对**。A64 的浮点转换集（`fcvt` / `fcvtl`）**基线就含半精度**，标准库
+自己的 aarch64 `vcvt_f32_f16` 也只标了 `neon`（实测：不带任何 FP16 开关就能编出
+`fcvtl v0.4s, v0.4h`）⇒ ⇒ 真正要守的只有那两条**半精度算术**汇编，`ops::float` /
+`ops::activation::gelu` / `ops::kernel::f16` 那几条转换路径**不需要**这道门。
+
+⇒ ⇒ **门禁**：① `src/ops/capability.rs` 的单测把 `AT_HWCAP` 的位、`/proc/cpuinfo` 的
+解析、以及「`dot.rs` 里不许再出现 `is_aarch64_feature_detected!("fp16" / "fhm")`」钉住；
+② aarch64 CI 多两步 —— 一步用 `-C target-feature=-dotprod,-fp16,-fhm` 编译（那几个探测
+因此仍是运行期的，跟 `-dotprod` 一个道理），一步**不带任何 FP16 开关真去 build**（必须
+是 build 而不是 check —— `check` 不跑汇编器，看不见「目标没有这条指令」）。
+
+**教训一**：**「运行期探测」和「编译期开关」绑在一起时，运行期那一半就不成立** —— 不是
+宏写错了，是宏的语义（编译期已知 ⇒ 恒为 `true`）和它的用途（守一条编译期才编得出来的
+汇编）天生冲突。⇒ ⇒ 凡是「为了编过所以要开某个开关」的代码，开关就会把守着它的探测
+一起废掉 ⇒ ⇒ **这类探测只能问硬件**（`AT_HWCAP`、`/proc/cpuinfo`），不能问编译器。
+
+**教训二**：**「编译期需要」和「运行期需要」是两条不同的轴** —— 汇编要 `fullfp16` /
+`fp16fml` 才编得出来，跑它要 FEAT_ASIMDHP / FEAT_ASIMDFHM 才行。把前者搬到函数级
+`#[target_feature]` 上，两条轴就分开了：**crate 不再要求消费者开那个开关**，而消费者
+**万一**还是开了（比如别的原因），运行期的门依然是真的。
+
+**教训三**：**issue 里的「波及面」要逐条复核，不要照单全收** —— 那张表把 `vcvt` 也列进去
+了，而它其实是基线指令；照单全收会让这次修复多出三处不必要的门（多一道门就是多一处
+「门自己出错」的机会）。⇒ ⇒ 判据是**那条指令在目标架构的基线里吗**，不是「它跟半精度
+有关吗」。
+
+**关联**：`src/ops/capability.rs`（新的探测模块）、`src/ops/dot.rs`（两条汇编的
+`#[target_feature]` 与两处守门）、`scripts/ci-aarch64-suite.sh`（新增
+`ops::capability::arm_tests` 过滤器）、`.github/workflows/ci.yml`（aarch64 job 的两个
+FP16 开关与新增的 build 步骤）、`Cargo.toml`（`ggml-f16-dot-parity` 的说明）、
+`README.md`（ARM64 一节）。
+
+### 4.123 同一类 SIGILL 还有两处：一处在 aarch64 的 TTS 路径（#548 没覆盖到），一处在 x86 的 F16 转换
+
+§4.121 修的是 `ops/dot.rs` 的两道门。**顺着「守卫必须覆盖被调函数声明的扩展」这条
+不变式把整个仓库扫了一遍，才知道同一类 SIGILL 一共三处**，而且 #548 那个报告只碰到了
+其中一处。
+
+**① aarch64 的 TTS 路径（同一台 Kirin 970，同一个 SIGILL，#548 没覆盖到）** ——
+`src/models/qwen3/tts/talker.rs` 的 `scale_f16_inplace` / `mad_f16_inplace` 用
+`vmulq_f16` / `vfmaq_f16`（**FEAT_ASIMDHP**），而它们的分派是
+`#[cfg(target_arch = "aarch64")]` ⇒ ⇒ **架构不是特性**：ARMv8.0 有 NEON、没有半精度
+算术 ⇒ ⇒ 在 Kirin 970 上走 TTS 路径就是同一个 SIGILL。修法：改成**运行期**问硬件
+（`ops::capability::has_fp16_simd()`），没有就退回标量版（标量版本来就是 x86 用的那份，
+⇒ 数值也顺带与 x86 对齐了）。
+
+**② x86 的 F16 转换（同一个形状，另一边）** —— `ops/float.rs` 的
+`f16_slice_to_f32_avx2` 声明 `avx2 + f16c`，门却只查 `has_f16c()` ⇒ ⇒ 编译器被允许
+在里面用 AVX2，而它**真的用了**：生成码里有 `vbroadcastss .LCPI4_0(%rip), %ymm0`
+（AVX2-only）⇒ ⇒ **有 F16C 没有 AVX2 的 CPU**（Intel 那档关了 AVX2 的 Pentium）跑 F16
+KV 时（写 K/V 走的正是 `f32_slice_to_f16`）⇒ **SIGILL**。修法：声明收成它真正需要的
+`avx + f16c`（`vcvtph2ps` 是 VEX 编码，转换本身不需要 AVX2），门同步成
+`has_avx() && has_f16c()`，并**新增 `has_avx()` 探针**（F16C 的指令是 VEX 编码 ⇒ 需要
+AVX；而 AVX2 不需要 ⇒ 那批 Pentium 保住快路径）。
+
+⇒ ⇒ **不变式**（这次写下来了）：
+
+> **一个带 `#[target_feature]` 的函数，运行它之前的那道门，必须证明它声明的每一个
+> 扩展都在；而且门必须是运行期的** —— `#[cfg(target_arch = ...)]` 只证明**架构**，而
+> 架构不蕴含扩展（ARMv8-A 有 NEON 没有半精度算术；x86-64 有 SSE2 没有 AVX2/F16C）。
+
+⇒ ⇒ **机器对账**：`scripts/simd_guard_audit.py --check`（CI 的 `simd-guard-audit` 一档）
+把这条不变式变成门：
+
+* **R1 运行期门**：调用点前面那道门证明的扩展，必须覆盖被调函数声明的每一个 ⇒ 现在
+  **137 个调用点**逐个核过；
+* **R2 编译期分派**：只靠 `#[cfg(target_arch = ...)]` 就到的调用点，被调函数只能用
+  **架构保证**的扩展（aarch64 的 NEON、x86_64 的 SSE2）⇒ ⇒ 这一条当场逮住 ①；
+* **R3 普查**：门在**上一层**（"薄包装"形状：包装函数自己没门，门在它的调用点）的
+  **117 个调用点**脚本看不见（要跟调用图），⇒ 只计数、不判失败，但**数字印出来**，
+  让这个盲区保持可见 ⇒ ⇒ 记进 roadmap。
+
+⇒ ⇒ 脚本本身也有边界，写在它的 docstring 里：它读源码文本，不建调用图；门可以是直接
+探针、**持有探针的局部变量**（`let use_avx2 = has_avx2_fma();`）、或 `HELPERS` 里
+写明契约的辅助函数。
+
+**教训一**：**修一类 bug 之前，先把这一类找齐** —— §4.121 修完 `ops/dot.rs` 就收工，
+会以为「这一类」只有两行代码；实际同一形状散在三个地方，而其中两个（aarch64 的 TTS、
+x86 的 F16 转换）**根本不在 issue 的描述里** ⇒ ⇒ 「守卫覆盖声明」是**仓库级**的
+不变式，不是某个文件的事 ⇒ ⇒ 它的检查也必须是仓库级的（脚本 + CI 一档门）。
+
+**教训二**：**`#[cfg(target_arch)]` 不是运行期门** —— 它证明的是「这台机器的架构」，
+不是「这台机器的扩展」；而**架构不蕴含扩展**（ARMv8-A 有 NEON 没半精度，x86-64 有
+SSE2 没 AVX2）⇒ ⇒ 凡是**编译期**分派到的东西，只能用**架构基线**的那部分扩展。
+
+**教训三**：**`#[target_feature]` 声明的扩展是许可，不是事实** —— 声明了 `avx2` 的
+函数里，编译器**就会**用 AVX2（哪怕源码里一句 AVX2 都没有：那个 `vbroadcastss ymm`
+是编译器自己加的）⇒ ⇒ 声明必须**正好等于代码真正需要的**，多写一个就多一份「守卫没
+承诺过」的义务。
+
+**关联**：`scripts/simd_guard_audit.py`（新的审计）、`.github/workflows/ci.yml`
+（`simd-guard-audit` 一档）、`src/ops/float.rs`（`has_avx()` 探针、两条 F16 转换的
+声明与门）、`src/models/qwen3/tts/talker.rs`（TTS 的 F16 累加分派）、§4.121
+（`ops::capability` 提供的运行期探测）、#548。
+
+### 4.124 发 0.1.1 时顺手量出来的真下限：声明的 MSRV 是个没人验过的数字
+
+发 0.1.1 之前想改一处打包元数据：`Cargo.toml` 里 `rust-version = "1.85"`，而代码
+明显用了更新的东西（`is_multiple_of` 的整数版是 Rust 1.87）。改之前想先把真下限量出来，
+结果量出来的东西比预想的难看，也比预想的更有意思。
+
+**量出来的三个下限，取最高的那个：**
+
+* **1.87** —— crate 自己的代码：`is_multiple_of`（整数版），在 `src/compute/linear.rs`
+  与 `src/vulkan/dense.rs` 的热路径上。
+* **1.88** —— 依赖集：`icu_* 2.3`（`idna` → `url` → `reqwest`）在 1.87 上直接拒绝编译，
+  而这正是消费者默认解析到的那套。
+* **1.89** —— **真正卡住的那个**：AVX-512 与 AMX 的内建函数（`std::arch::x86_64` 里的
+  `stdarch_x86_avx512` / `x86_amx_intrinsics`）在 1.89 之前还是 unstable，而本 crate
+  **无条件**用到它们。在 1.88 上编，238 个 `error[E0658]: use of unstable library
+  feature`。
+
+**1.89 上 `cargo check --locked --all-targets` 通过（exit 0，43 秒）**，所以下限是 1.89。
+
+**为什么这个下限跟 CPU 无关**：内建函数必须**通过类型检查**，哪怕这台机器永远不会执行
+它。所以哪怕一个下游用户永远不跑 AVX-512 的路径，crate 也得在 1.89 上才能编出来。
+这条不是「我们的代码用了新特性」，是「stdarch 的某批内建函数在某个版本才稳定」。
+
+**旧值 1.85 意味着什么**：cargo 不拦，1.85/1.86 的消费者一路编到 crate 自己的代码，
+撞上一堆 `unstable feature`、`is_multiple_of` 不存在、依赖也要更高版本之类的错误，
+而这些错误里没有一句在说「这个 crate 需要更新的工具链」。**crates.io 上的 0.1.0 写的
+就是 1.85**，所以这不是纸面上的问题。
+
+**这次把它钉住了**：CI 新增一档 `MSRV build`，用 `rustup toolchain install 1.89.0`
+装出**声明的那一版**编译器，然后 `cargo +1.89.0 check --locked --all-targets`。版本号在
+CI 里是写出来的字符串（不是从 action 的 tag 推出来的），就是为了能跟 `Cargo.toml`
+对着看。**规矩：改 `rust-version` 必须同时改那一档 CI。**
+
+**教训一**：**一个没人验过的声明等于没有声明**。`rust-version` 在这个仓库里躺了很久，
+写的是 1.85，而实际下限是 1.89 —— 中间差了四个版本，**期间没有任何一处会红**。
+⇒ ⇒ 声明型元数据的价值全在于「有人验」；没有验的那行字只是看着像约束的注释。
+
+**教训二**：**下限是整张图的下限，不是某个文件的下限**。这个 crate 的下限有三个来源
+（自己的代码、依赖集、stdarch 的稳定性），而最高的那个来自**第三方**（stdarch 的
+AVX-512 内建函数何时稳定）。只看自己的代码会漏掉依赖，只看依赖会漏掉 stdarch。
+
+**教训三**：**先量再改**。这次差点把一个没量过的数（1.88，只看了依赖的错误就下结论）
+合进发布 PR —— 那个数比 1.85 好一点，但仍然是错的。改声明性数字之前，先把工具链装上，
+真编一遍。
+
+**关联**：`Cargo.toml`（`rust-version = "1.89"` 与它的注释）、`.github/workflows/ci.yml`
+（`MSRV build` 一档）、§4.122（#550）、§4.123（#551）、#552（0.1.1 的版本号）。

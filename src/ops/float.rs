@@ -240,6 +240,8 @@ use crate::wgpu::WgpuContext;
 use std::arch::asm;
 
 #[cfg(target_arch = "x86_64")]
+static HAS_AVX: AtomicBool = AtomicBool::new(false);
+#[cfg(target_arch = "x86_64")]
 static HAS_AVX2_FMA: AtomicBool = AtomicBool::new(false);
 #[cfg(target_arch = "x86_64")]
 static HAS_F16C: AtomicBool = AtomicBool::new(false);
@@ -514,12 +516,14 @@ fn init_cpu_features() {
     if INIT_DONE.load(Ordering::Relaxed) {
         return;
     }
+    let avx = is_x86_feature_detected!("avx");
     let avx2_fma = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
     let f16c = is_x86_feature_detected!("f16c");
     let avxvnni = is_x86_feature_detected!("avxvnni");
     let avx512_fma = is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("fma");
     let avx512bw = is_x86_feature_detected!("avx512bw");
     let avx512vnni = is_x86_feature_detected!("avx512vnni");
+    HAS_AVX.store(avx, Ordering::Relaxed);
     HAS_AVX2_FMA.store(avx2_fma, Ordering::Relaxed);
     HAS_F16C.store(f16c, Ordering::Relaxed);
     HAS_AVXVNNI.store(avxvnni, Ordering::Relaxed);
@@ -527,6 +531,24 @@ fn init_cpu_features() {
     HAS_AVX512_BW.store(avx512bw, Ordering::Relaxed);
     HAS_AVX512_VNNI.store(avx512vnni, Ordering::Relaxed);
     INIT_DONE.store(true, Ordering::Relaxed);
+}
+
+/// AVX (the 256-bit register file). F16C's instructions are VEX-encoded, so
+/// they need AVX as well -- but not AVX2: a CPU with F16C and no AVX2 (some
+/// of Intel's Pentium parts) can still convert half precision fast.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub fn has_avx() -> bool {
+    if !INIT_DONE.load(Ordering::Relaxed) {
+        init_cpu_features();
+    }
+    HAS_AVX.load(Ordering::Relaxed)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+pub const fn has_avx() -> bool {
+    false
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -986,7 +1008,12 @@ pub fn f32_slice_to_f16(src: &[f32], dst: &mut [u16]) {
     debug_assert_eq!(src.len(), dst.len());
     #[cfg(target_arch = "x86_64")]
     {
-        if has_f16c() {
+        // The kernel declares `avx + f16c`, and the guard has to prove both:
+        // F16C's instructions are VEX-encoded, so they need AVX. (The old
+        // `has_f16c()` guard let a CPU with F16C but no AVX2 into a kernel
+        // that declared `avx2`, and the compiler duly emitted `vbroadcastss
+        // ymm` in it -- a SIGILL on exactly those CPUs.)
+        if has_avx() && has_f16c() {
             unsafe {
                 f32_slice_to_f16_avx2(src, dst);
             }
@@ -1014,7 +1041,9 @@ pub fn f16_slice_to_f32(src: &[u16], dst: &mut [f32]) {
     debug_assert_eq!(src.len(), dst.len());
     #[cfg(target_arch = "x86_64")]
     {
-        if has_f16c() {
+        // See `f32_slice_to_f16`: the guard has to cover what the kernel
+        // declares, and the kernel only needs AVX + F16C.
+        if has_avx() && has_f16c() {
             unsafe {
                 f16_slice_to_f32_avx2(src, dst);
             }
@@ -1036,7 +1065,12 @@ pub fn f16_slice_to_f32(src: &[u16], dst: &mut [f32]) {
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2", enable = "f16c")]
+// AVX + F16C is what these two need: `vcvtph2ps` / `vcvtps2ph` are
+// VEX-encoded, and the loop itself has no AVX2 instruction in it. The
+// declaration has to name exactly that, because the compiler is allowed to
+// use every extension it names -- an `avx2` here is what put `vbroadcastss
+// ymm` into the code, and the guard in front of it did not promise AVX2.
+#[target_feature(enable = "avx", enable = "f16c")]
 unsafe fn f16_slice_to_f32_avx2(src: &[u16], dst: &mut [f32]) {
     use std::arch::x86_64::*;
     let mut i = 0;
@@ -1085,6 +1119,8 @@ unsafe fn f32_slice_to_f16_neon(src: &[f32], dst: &mut [u16]) {
 }
 
 #[cfg(target_arch = "x86_64")]
+// See `f16_slice_to_f32_avx2`: same extensions, same reason.
+#[target_feature(enable = "avx", enable = "f16c")]
 unsafe fn f32_slice_to_f16_avx2(src: &[f32], dst: &mut [u16]) {
     use std::arch::x86_64::*;
     let n = src.len();

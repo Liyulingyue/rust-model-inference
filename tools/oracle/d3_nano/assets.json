@@ -1,0 +1,10 @@
+{
+  "state": "See @receipt for the damaged blender.",
+  "assets": {"@receipt": "models/d3.1-nano/assets/example-receipt.png"},
+  "questions": {
+    "listed": {
+      "type": "noul",
+      "instructions": "Does the receipt list the blender?"
+    }
+  }
+}

@@ -29,7 +29,9 @@ use super::trace;
 use super::weights::Qwen35MoeWeights;
 use crate::core::thread_pool::ComputePool;
 use crate::ops::activation::silu_inplace;
-use crate::ops::kernel::PreparedRows;
+use crate::ops::kernel::{
+    matmul_prepared_jobs, PreparedMatmulJob, PreparedRows, QuantizedTensor, Weight,
+};
 
 /// Routed + shared expert output for one token, written into `out`.
 ///
@@ -136,6 +138,339 @@ pub(crate) fn forward_qwen35moe_token(
         layer,
         step,
     )?;
+    Ok(())
+}
+
+/// Routed + shared expert output for a CPU token batch.
+///
+/// The arithmetic is the same as [`forward_qwen35moe_token`]; the batching
+/// only keeps each prepared activation and replaces the per-projection pool
+/// dispatches with three dispatches per layer.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn forward_qwen35moe_batch(
+    moe: &Qwen35MoeWeights<'_>,
+    cfg: &Qwen35Moe,
+    weights_scale: f32,
+    input: &[f32],
+    n_tokens: usize,
+    out: &mut [f32],
+    prepared: &mut PreparedRows,
+    scratch: &mut super::scratch::Qwen35MoeScratch,
+    pool: &ComputePool,
+    layer: usize,
+    base_step: usize,
+) -> Result<(), String> {
+    let n_embd = moe.n_embd;
+    let n_ff_exp = moe.n_ff_exp;
+    let used = cfg.n_expert_used;
+    if n_tokens == 0 || used == 0 || used > moe.n_expert {
+        return Err("invalid qwen35moe batch dimensions".into());
+    }
+    let input_len = n_tokens
+        .checked_mul(n_embd)
+        .ok_or("qwen35moe batch input shape overflow")?;
+    if input.len() != input_len || out.len() != input_len {
+        return Err("qwen35moe batch input/output shape mismatch".into());
+    }
+    let assignments = n_tokens
+        .checked_mul(used)
+        .ok_or("qwen35moe batch assignment overflow")?;
+
+    let gate_probe = moe.gate(0);
+    let up_probe = moe.up(0);
+    let down_probe = moe.down(0);
+    let has_shared = moe.gate_shexp.is_some() && moe.up_shexp.is_some() && moe.down_shexp.is_some();
+    let n_ff_shexp = cfg.n_ff_shexp;
+    if has_shared
+        && (n_ff_shexp == 0
+            || moe
+                .gate_shexp
+                .as_ref()
+                .is_some_and(|w| w.n_out != n_ff_shexp)
+            || moe.up_shexp.as_ref().is_some_and(|w| w.n_out != n_ff_shexp)
+            || moe
+                .down_shexp
+                .as_ref()
+                .is_some_and(|w| w.n_in != n_ff_shexp || w.n_out != n_embd))
+    {
+        return Err("qwen35moe shared expert shape does not match the configuration".into());
+    }
+
+    let mut need_q8 = moe.gate_inp.needs_q8_0_activation()
+        || gate_probe.needs_q8_0_activation()
+        || up_probe.needs_q8_0_activation();
+    let mut need_q8k = moe.gate_inp.uses_q8_k() || gate_probe.uses_q8_k() || up_probe.uses_q8_k();
+    if has_shared {
+        let gate = moe.gate_shexp.as_ref().unwrap();
+        let up = moe.up_shexp.as_ref().unwrap();
+        need_q8 |= gate.needs_q8_0_activation() || up.needs_q8_0_activation();
+        need_q8k |= gate.uses_q8_k() || up.uses_q8_k();
+    }
+    prepared.prepare(input, n_tokens, n_embd, need_q8, need_q8k)?;
+
+    scratch.router_logits.resize(n_tokens * moe.n_expert, 0.0);
+    scratch.shared_router_gate.resize(n_tokens, 0.0);
+    scratch.shared_router_gate.fill(0.0);
+    let shared_router_weight = (has_shared && moe.gate_inp_shexp.is_some()).then(|| {
+        Weight::from_quantized(QuantizedTensor::F32 {
+            data: moe.gate_inp_shexp.as_ref().unwrap().clone(),
+            n_in: n_embd,
+            n_out: 1,
+        })
+    });
+    {
+        let super::scratch::Qwen35MoeScratch {
+            router_logits,
+            shared_router_gate,
+            ..
+        } = &mut *scratch;
+        let mut jobs =
+            Vec::with_capacity(n_tokens * (1 + usize::from(shared_router_weight.is_some())));
+        let mut logits_chunks = router_logits.chunks_exact_mut(moe.n_expert);
+        let mut gate_chunks = shared_router_gate.chunks_exact_mut(1);
+        for token in 0..n_tokens {
+            let logits = logits_chunks.next().unwrap();
+            jobs.push(PreparedMatmulJob {
+                weight: &moe.gate_inp,
+                prepared: &*prepared,
+                input,
+                row: token,
+                output: logits,
+            });
+            if let Some(weight) = shared_router_weight.as_ref() {
+                jobs.push(PreparedMatmulJob {
+                    weight,
+                    prepared: &*prepared,
+                    input,
+                    row: token,
+                    output: gate_chunks.next().unwrap(),
+                });
+            }
+        }
+        matmul_prepared_jobs(&mut jobs, pool)?;
+    }
+
+    scratch.chosen.clear();
+    scratch.scores.clear();
+    scratch.chosen.reserve(assignments);
+    scratch.scores.reserve(assignments);
+    for token in 0..n_tokens {
+        let step = base_step + token;
+        let (chosen, scaled) = route_experts(
+            &scratch.router_logits[token * moe.n_expert..(token + 1) * moe.n_expert],
+            used,
+            weights_scale,
+            layer,
+            step,
+        )?;
+        scratch.chosen.extend_from_slice(&chosen);
+        scratch.scores.extend_from_slice(&scaled);
+        trace::layer_1d(
+            "ffn_moe_input",
+            layer,
+            step,
+            &input[token * n_embd..(token + 1) * n_embd],
+        );
+    }
+
+    scratch.expert_gate.resize(assignments * n_ff_exp, 0.0);
+    scratch.expert_up.resize(assignments * n_ff_exp, 0.0);
+    scratch.expert_down.resize(assignments * n_embd, 0.0);
+    if has_shared {
+        scratch.shared_gate.resize(n_tokens * n_ff_shexp, 0.0);
+        scratch.shared_up.resize(n_tokens * n_ff_shexp, 0.0);
+        scratch.shared_down.resize(n_tokens * n_embd, 0.0);
+    }
+
+    let mut gate_weights = Vec::with_capacity(assignments);
+    let mut up_weights = Vec::with_capacity(assignments);
+    for &expert in &scratch.chosen {
+        gate_weights.push(moe.gate(expert));
+        up_weights.push(moe.up(expert));
+    }
+    {
+        let super::scratch::Qwen35MoeScratch {
+            chosen,
+            expert_gate,
+            expert_up,
+            shared_gate,
+            shared_up,
+            ..
+        } = &mut *scratch;
+        let mut jobs = Vec::with_capacity(assignments * 2 + n_tokens * 2 * usize::from(has_shared));
+        let mut gate_chunks = expert_gate.chunks_exact_mut(n_ff_exp);
+        let mut up_chunks = expert_up.chunks_exact_mut(n_ff_exp);
+        for (index, _expert) in chosen.iter().enumerate() {
+            let token = index / used;
+            jobs.push(PreparedMatmulJob {
+                weight: &gate_weights[index],
+                prepared: &*prepared,
+                input,
+                row: token,
+                output: gate_chunks.next().unwrap(),
+            });
+            jobs.push(PreparedMatmulJob {
+                weight: &up_weights[index],
+                prepared: &*prepared,
+                input,
+                row: token,
+                output: up_chunks.next().unwrap(),
+            });
+        }
+        if has_shared {
+            let gate_weight = moe.gate_shexp.as_ref().unwrap();
+            let up_weight = moe.up_shexp.as_ref().unwrap();
+            let mut shared_gate_chunks = shared_gate.chunks_exact_mut(n_ff_shexp);
+            let mut shared_up_chunks = shared_up.chunks_exact_mut(n_ff_shexp);
+            for token in 0..n_tokens {
+                jobs.push(PreparedMatmulJob {
+                    weight: gate_weight,
+                    prepared: &*prepared,
+                    input,
+                    row: token,
+                    output: shared_gate_chunks.next().unwrap(),
+                });
+                jobs.push(PreparedMatmulJob {
+                    weight: up_weight,
+                    prepared: &*prepared,
+                    input,
+                    row: token,
+                    output: shared_up_chunks.next().unwrap(),
+                });
+            }
+        }
+        matmul_prepared_jobs(&mut jobs, pool)?;
+    }
+
+    for (gate, up) in scratch
+        .expert_gate
+        .chunks_exact_mut(n_ff_exp)
+        .zip(scratch.expert_up.chunks_exact(n_ff_exp))
+    {
+        silu_inplace(gate);
+        for (g, u) in gate.iter_mut().zip(up) {
+            *g *= *u;
+        }
+    }
+    if has_shared {
+        for (gate, up) in scratch
+            .shared_gate
+            .chunks_exact_mut(n_ff_shexp)
+            .zip(scratch.shared_up.chunks_exact(n_ff_shexp))
+        {
+            silu_inplace(gate);
+            for (g, u) in gate.iter_mut().zip(up) {
+                *g *= *u;
+            }
+        }
+    }
+
+    {
+        let super::scratch::Qwen35MoeScratch {
+            down_prepared,
+            expert_gate,
+            ..
+        } = &mut *scratch;
+        down_prepared.prepare(
+            &expert_gate[..assignments * n_ff_exp],
+            assignments,
+            n_ff_exp,
+            down_probe.needs_q8_0_activation(),
+            down_probe.uses_q8_k(),
+        )?;
+    }
+    if has_shared {
+        let down_weight = moe.down_shexp.as_ref().unwrap();
+        let super::scratch::Qwen35MoeScratch {
+            shared_down_prepared,
+            shared_gate,
+            ..
+        } = &mut *scratch;
+        shared_down_prepared.prepare(
+            &shared_gate[..n_tokens * n_ff_shexp],
+            n_tokens,
+            n_ff_shexp,
+            down_weight.needs_q8_0_activation(),
+            down_weight.uses_q8_k(),
+        )?;
+    }
+
+    let mut down_weights = Vec::with_capacity(assignments);
+    for &expert in &scratch.chosen {
+        down_weights.push(moe.down(expert));
+    }
+    {
+        let super::scratch::Qwen35MoeScratch {
+            expert_gate,
+            expert_down,
+            shared_gate,
+            shared_down,
+            down_prepared,
+            shared_down_prepared,
+            ..
+        } = &mut *scratch;
+        let expert_input = &expert_gate[..assignments * n_ff_exp];
+        let mut jobs = Vec::with_capacity(assignments + n_tokens * usize::from(has_shared));
+        let mut down_chunks = expert_down.chunks_exact_mut(n_embd);
+        for index in 0..assignments {
+            jobs.push(PreparedMatmulJob {
+                weight: &down_weights[index],
+                prepared: &*down_prepared,
+                input: expert_input,
+                row: index,
+                output: down_chunks.next().unwrap(),
+            });
+        }
+        if has_shared {
+            let down_weight = moe.down_shexp.as_ref().unwrap();
+            let shared_input = &shared_gate[..n_tokens * n_ff_shexp];
+            let mut shared_down_chunks = shared_down.chunks_exact_mut(n_embd);
+            for token in 0..n_tokens {
+                jobs.push(PreparedMatmulJob {
+                    weight: down_weight,
+                    prepared: &*shared_down_prepared,
+                    input: shared_input,
+                    row: token,
+                    output: shared_down_chunks.next().unwrap(),
+                });
+            }
+        }
+        matmul_prepared_jobs(&mut jobs, pool)?;
+    }
+
+    for token in 0..n_tokens {
+        let step = base_step + token;
+        let out_row = &mut out[token * n_embd..(token + 1) * n_embd];
+        out_row.fill(0.0);
+        for slot in 0..used {
+            let index = token * used + slot;
+            let score = scratch.scores[index];
+            let down = &scratch.expert_down[index * n_embd..(index + 1) * n_embd];
+            for (o, v) in out_row.iter_mut().zip(down) {
+                *o += score * v;
+            }
+        }
+        trace::layer_1d("ffn_moe_out", layer, step, out_row);
+
+        if has_shared {
+            let shared = &scratch.shared_down[token * n_embd..(token + 1) * n_embd];
+            trace::layer_1d("ffn_shexp", layer, step, shared);
+            let gate = scratch.shared_router_gate[token];
+            trace::layer_1d("shared_expert_gate", layer, step, &[gate]);
+            let scale = 1.0 / (1.0 + (-gate).exp());
+            trace::layer_1d("shared_expert_gate_sigmoid", layer, step, &[scale]);
+            for (o, s) in out_row.iter_mut().zip(shared) {
+                *o += scale * s;
+            }
+            if trace::trace_enabled("ffn_shexp_gated") {
+                let gated: Vec<f32> = shared.iter().map(|s| scale * s).collect();
+                trace::layer_1d("ffn_shexp_gated", layer, step, &gated);
+            }
+            trace::layer_1d("ffn_out", layer, step, out_row);
+        } else {
+            trace::layer_1d("ffn_shexp_gated", layer, step, &[]);
+        }
+    }
     Ok(())
 }
 
@@ -488,6 +823,7 @@ mod tests {
                 n_ff_exp: 1,
                 n_ff_shexp: 0,
                 weights_scale: 1.0,
+                reference_arithmetic: true,
             };
             let mut output = [0.0; WIDTH];
             forward_qwen35moe_token(
@@ -506,5 +842,113 @@ mod tests {
                 assert!((actual - expected).abs() <= 2e-8, "{actual} != {expected}");
             }
         }
+    }
+
+    #[test]
+    fn cpu_batch_matches_the_token_loop() {
+        const WIDTH: usize = 8;
+        const FF: usize = 2;
+        const EXPERTS: usize = 4;
+        const USED: usize = 2;
+        const TOKENS: usize = 3;
+
+        let mut router = vec![0.0f32; EXPERTS * WIDTH];
+        let mut up = vec![0.0f32; EXPERTS * FF * WIDTH];
+        let mut gate = vec![0.0f32; EXPERTS * FF * WIDTH];
+        let mut down = vec![0.0f32; EXPERTS * WIDTH * FF];
+        for expert in 0..EXPERTS {
+            router[expert * WIDTH] = expert as f32 * 0.25;
+            for out in 0..FF {
+                for input in 0..WIDTH {
+                    let index = (expert * FF + out) * WIDTH + input;
+                    up[index] = ((index * 7 + 3) % 11) as f32 * 0.03 - 0.1;
+                    gate[index] = ((index * 5 + 1) % 13) as f32 * 0.02 - 0.08;
+                }
+            }
+            for out in 0..WIDTH {
+                for input in 0..FF {
+                    let index = (expert * WIDTH + out) * FF + input;
+                    down[index] = ((index * 3 + 2) % 9) as f32 * 0.04 - 0.12;
+                }
+            }
+        }
+        let bytes = |values: Vec<f32>| {
+            values
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect::<Vec<_>>()
+        };
+        let (up, gate, down) = (bytes(up), bytes(gate), bytes(down));
+        let moe = Qwen35MoeWeights {
+            gate_inp: Weight::from_quantized(QuantizedTensor::F32 {
+                data: router,
+                n_in: WIDTH,
+                n_out: EXPERTS,
+            }),
+            up_exps: &up,
+            gate_exps: &gate,
+            down_exps: &down,
+            up_type: GGMLType::F32,
+            gate_type: GGMLType::F32,
+            down_type: GGMLType::F32,
+            round_bf16_expert_input: false,
+            n_expert: EXPERTS,
+            n_ff_exp: FF,
+            n_embd: WIDTH,
+            stride_up: FF * WIDTH * 4,
+            stride_gate: FF * WIDTH * 4,
+            stride_down: WIDTH * FF * 4,
+            gate_inp_shexp: Some(vec![0.0; WIDTH]),
+            up_shexp: None,
+            gate_shexp: None,
+            down_shexp: None,
+        };
+        let config = Qwen35Moe {
+            n_expert: EXPERTS,
+            n_expert_used: USED,
+            n_ff_exp: FF,
+            n_ff_shexp: 0,
+            weights_scale: 1.0,
+            reference_arithmetic: true,
+        };
+        let input: Vec<f32> = (0..TOKENS * WIDTH)
+            .map(|index| (index as f32 * 0.17).sin())
+            .collect();
+        let pool = ComputePool::new(1);
+        let mut expected = vec![0.0f32; input.len()];
+        for token in 0..TOKENS {
+            let offset = token * WIDTH;
+            forward_qwen35moe_token(
+                &moe,
+                &config,
+                1.0,
+                &input[offset..offset + WIDTH],
+                &mut expected[offset..offset + WIDTH],
+                &mut PreparedRows::new(1, WIDTH),
+                &pool,
+                0,
+                token,
+            )
+            .unwrap();
+        }
+
+        let mut actual = vec![0.0f32; input.len()];
+        let mut prepared = PreparedRows::new(TOKENS, WIDTH);
+        let mut scratch = super::super::scratch::Qwen35MoeScratch::new(&config, TOKENS);
+        forward_qwen35moe_batch(
+            &moe,
+            &config,
+            1.0,
+            &input,
+            TOKENS,
+            &mut actual,
+            &mut prepared,
+            &mut scratch,
+            &pool,
+            0,
+            0,
+        )
+        .unwrap();
+        assert_eq!(actual, expected);
     }
 }

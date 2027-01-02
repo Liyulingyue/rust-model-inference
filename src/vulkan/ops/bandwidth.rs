@@ -241,6 +241,391 @@ fn median_dispatch_us(
     samples[3]
 }
 
+/// Time the recurrent (GDN) update on the decode shape.
+///
+/// The MoE and the dense projections have probes; the recurrent update did
+/// not, and a hybrid model spends most of its layers on it -- the state
+/// update is a chain over the state columns, so it is latency bound and its
+/// cost does not follow the weight bytes. The dimensions below are the
+/// ones a Qwen3.5 MoE checkpoint uses (16 key heads, 32 value heads, a
+/// 128-wide head). Timing is diagnostic, never a correctness gate.
+///
+/// Run one probe at a time (`--test-threads=1`): the probes are
+/// `#[ignore]`d, but a filtered run still runs the selected tests in
+/// parallel, and on one device they measure each other.
+#[test]
+#[ignore = "requires a physical Vulkan device"]
+fn recurrent_ssm_projection_timings() {
+    use super::{f32_region, GpuBuffer, Qwen3Ops};
+    let context = crate::vulkan::leaked_test_context();
+    const K_HEADS: usize = 16;
+    const V_HEADS: usize = 32;
+    const DIM: usize = 128;
+    for rows in [1usize, 8] {
+        let mut cursor = 0;
+        let q = f32_region(&mut cursor, rows * K_HEADS * DIM).unwrap();
+        let k = f32_region(&mut cursor, rows * K_HEADS * DIM).unwrap();
+        let v = f32_region(&mut cursor, rows * V_HEADS * DIM).unwrap();
+        let gate = f32_region(&mut cursor, rows * V_HEADS * DIM).unwrap();
+        let beta = f32_region(&mut cursor, rows * V_HEADS).unwrap();
+        let alpha = f32_region(&mut cursor, rows * V_HEADS).unwrap();
+        let output = f32_region(&mut cursor, rows * V_HEADS * DIM).unwrap();
+        let state = f32_region(&mut cursor, V_HEADS * DIM * DIM).unwrap();
+        let norm = vec![1.0f32; DIM];
+        let zero = vec![0.0f32; V_HEADS];
+        let buffers: Vec<GpuBuffer> = [&zero[..], &zero[..], &norm[..]]
+            .into_iter()
+            .map(|values| unsafe { context.upload_static(bytemuck::cast_slice(values)) }.unwrap())
+            .collect();
+        let mut ops = Qwen3Ops::new_with_size(context, cursor, 2).unwrap();
+        let bindings = ops.bind_buffers(&buffers).unwrap();
+        let median_us = median_dispatch_us(context, |commands| {
+            ops.record_qwen35_recurrent_ssm_layout(
+                commands, bindings, q, k, v, gate, beta, alpha, output, state, 0, 1, K_HEADS,
+                V_HEADS, DIM, 1e-6, rows, false, false,
+            )
+            .unwrap();
+        });
+        println!(
+            "op=recurrent_ssm rows={rows} v_heads={V_HEADS} head_dim={DIM} median_us={median_us:.2}"
+        );
+    }
+}
+
+/// What the barrier after every dispatch costs.
+///
+/// Every dispatch in the operator arena is followed by a device-wide
+/// memory barrier, so two dispatches cannot overlap: the second one
+/// starts after the first one has finished everywhere on the device.
+/// This probe records the same projection twice -- once with that
+/// barrier and once without it -- so the barrier's share of a dispatch
+/// is visible. The output is not read: a dispatch without a barrier may
+/// read what the previous one has not written yet, and this probe is
+/// about the time, not about the numbers. Timing is diagnostic, never a
+/// correctness gate.
+#[test]
+#[ignore = "requires a physical Vulkan device"]
+fn barrier_cost_per_dispatch() {
+    use super::{f32_region, region, synthetic_weight, Qwen3Ops, TokenCommands};
+    const N: usize = 2048;
+    const COLUMNS: usize = 2048;
+    const ROWS: usize = 1;
+    const ROUNDS: usize = 9;
+    let context = crate::vulkan::leaked_test_context();
+    for format in [GpuWeightFormat::Q4_K, GpuWeightFormat::Q6_K] {
+        let storage = synthetic_weight(format, N, COLUMNS);
+        let mut buffers = UploadedBuffers::new(context);
+        let weights = vec![buffers.upload(&storage).unwrap()];
+        let mut cursor = 0;
+        let input = f32_region(&mut cursor, ROWS * N).unwrap();
+        let codes = region(&mut cursor, ROWS * N).unwrap();
+        let scales = f32_region(&mut cursor, ROWS * N / 256).unwrap();
+        let outputs = vec![(
+            f32_region(&mut cursor, ROWS * COLUMNS).unwrap(),
+            COLUMNS,
+            COLUMNS * 4,
+        )];
+        let used = cursor;
+        let values: Vec<_> = (0..ROWS * N)
+            .map(|i| ((i * 17 % 193) as f32 - 96.0) / 77.0)
+            .collect();
+        let mut ops = Qwen3Ops::new_with_size(context, used.max(16 << 20), 4).unwrap();
+        let bindings = ops.bind_weight_buffers(&weights, &[format]).unwrap();
+        ops.write_f32(input, &values).unwrap();
+        let commands = TokenCommands::begin(context).unwrap();
+        ops.record_quantize_q8_k_rows(&commands, input, codes, scales, N, ROWS, N)
+            .unwrap();
+        commands.submit_and_wait().unwrap();
+        let (push, ordinary) = super::matmul_rows_push(
+            used,
+            &context.limits,
+            bindings,
+            codes,
+            scales,
+            None,
+            &outputs,
+            N,
+            ROWS,
+            N,
+        )
+        .unwrap();
+        let pipeline = format.layout().2;
+        let mut with_barrier: Vec<f64> = Vec::new();
+        let mut without_barrier: Vec<f64> = Vec::new();
+        for _ in 0..ROUNDS {
+            with_barrier.push(median_dispatch_us(context, |commands| {
+                ops.record_linear_dispatch(commands, pipeline, bindings, &push, ordinary);
+            }));
+            without_barrier.push(median_dispatch_us(context, |commands| {
+                ops.record_linear_dispatch_deferred(commands, pipeline, bindings, &push, ordinary);
+            }));
+        }
+        with_barrier.sort_by(f64::total_cmp);
+        without_barrier.sort_by(f64::total_cmp);
+        println!(
+            "op=barrier_cost format={format:?} with_barrier_min_us={:.2} without_barrier_min_us={:.2} ratio={:.2}",
+            with_barrier[0],
+            without_barrier[0],
+            with_barrier[0] / without_barrier[0]
+        );
+        println!(
+            "op=barrier_cost format={format:?} with_barrier_median_us={:.2} without_barrier_median_us={:.2} ratio={:.2}",
+            with_barrier[with_barrier.len() / 2],
+            without_barrier[without_barrier.len() / 2],
+            with_barrier[with_barrier.len() / 2] / without_barrier[without_barrier.len() / 2]
+        );
+    }
+}
+
+/// The same dispatch on a small arena and on a huge one.
+///
+/// The barrier between two dispatches is a device-wide memory barrier, so
+/// the question is whether the arena's size is part of what a dispatch
+/// costs. This probe records the same projection with the arena at several
+/// sizes. Every arena is built once and every round measures every arena,
+/// so a clock that drifts between the samples does not turn into a
+/// difference between the sizes. The minimum is the number to read: it is
+/// the one sample that ran at the device's best clock. Timing is
+/// diagnostic, never a correctness gate.
+///
+/// Run one probe at a time (`--test-threads=1`): the probes are
+/// `#[ignore]`d, but a filtered run still runs the selected tests in
+/// parallel, and on one device they measure each other.
+#[test]
+#[ignore = "requires a physical Vulkan device"]
+fn dispatch_cost_against_the_arena_size() {
+    use super::{f32_region, region, synthetic_weight, Qwen3Ops, TokenCommands};
+    const N: usize = 2048;
+    const COLUMNS: usize = 2048;
+    const ROWS: usize = 1;
+    const ROUNDS: usize = 9;
+    let context = crate::vulkan::leaked_test_context();
+    for format in [GpuWeightFormat::Q4_K, GpuWeightFormat::Q6_K] {
+        let storage = synthetic_weight(format, N, COLUMNS);
+        let mut buffers = UploadedBuffers::new(context);
+        let weights = vec![buffers.upload(&storage).unwrap()];
+        let mut cursor = 0;
+        let input = f32_region(&mut cursor, ROWS * N).unwrap();
+        let codes = region(&mut cursor, ROWS * N).unwrap();
+        let scales = f32_region(&mut cursor, ROWS * N / 256).unwrap();
+        let outputs = vec![(
+            f32_region(&mut cursor, ROWS * COLUMNS).unwrap(),
+            COLUMNS,
+            COLUMNS * 4,
+        )];
+        let used = cursor;
+        let values: Vec<_> = (0..ROWS * N)
+            .map(|i| ((i * 17 % 193) as f32 - 96.0) / 77.0)
+            .collect();
+        // Build every arena once. A fresh allocation per round would move
+        // the buffer the dispatch reads, which is a confound of its own.
+        let mut arenas: Vec<(u64, Box<Qwen3Ops<'static>>, super::OperatorBindings)> = Vec::new();
+        for arena_mb in [16u64, 64, 256, 1024] {
+            let arena = (arena_mb as usize * 1024 * 1024).max(used);
+            // The device caps the arena at `max_storage_buffer_range`; past
+            // that the probe has nothing left to say, so it stops instead
+            // of failing the run.
+            let Ok(mut ops) = Qwen3Ops::new_with_size(context, arena, 4) else {
+                println!(
+                    "op=dense_projection format={format:?} arena_mb={arena_mb} the device refuses this arena"
+                );
+                break;
+            };
+            let bindings = ops.bind_weight_buffers(&weights, &[format]).unwrap();
+            ops.write_f32(input, &values).unwrap();
+            let commands = TokenCommands::begin(context).unwrap();
+            ops.record_quantize_q8_k_rows(&commands, input, codes, scales, N, ROWS, N)
+                .unwrap();
+            commands.submit_and_wait().unwrap();
+            arenas.push((arena_mb, Box::new(ops), bindings));
+        }
+        let mut samples: Vec<(u64, Vec<f64>)> =
+            arenas.iter().map(|(mb, _, _)| (*mb, Vec::new())).collect();
+        for _ in 0..ROUNDS {
+            for (index, (_, ops, bindings)) in arenas.iter().enumerate() {
+                let (push, ordinary) = super::matmul_rows_push(
+                    used,
+                    &context.limits,
+                    *bindings,
+                    codes,
+                    scales,
+                    None,
+                    &outputs,
+                    N,
+                    ROWS,
+                    N,
+                )
+                .unwrap();
+                let pipeline = format.layout().2;
+                let measured = median_dispatch_us(context, |commands| {
+                    ops.record_linear_dispatch(commands, pipeline, *bindings, &push, ordinary);
+                });
+                samples[index].1.push(measured);
+            }
+        }
+        for (arena_mb, mut list) in samples {
+            list.sort_by(f64::total_cmp);
+            println!(
+                "op=dense_projection format={format:?} arena_mb={arena_mb} min_us={:.2} median_us={:.2} max_us={:.2}",
+                list[0],
+                list[list.len() / 2],
+                list[list.len() - 1]
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "times resident H3-shaped operators, requires a physical Vulkan device"]
+fn h3_resident_operator_timings() {
+    use super::{
+        synthetic_weight, vk, AttentionRuntime, BatchedLinearRuntime, GpuMatmulMode, TokenCommands,
+    };
+    use crate::ops::nn::AttentionSpec;
+    let context = crate::vulkan::leaked_test_context();
+    let valid_bits = unsafe {
+        context
+            .instance
+            .get_physical_device_queue_family_properties(context._physical_device)
+            [context.queue_family as usize]
+            .timestamp_valid_bits
+    };
+    assert!(valid_bits > 0, "compute queue does not support timestamps");
+    let mask = u64::MAX >> (64 - valid_bits);
+    let query_info = vk::QueryPoolCreateInfo::builder()
+        .query_type(vk::QueryType::TIMESTAMP)
+        .query_count(2);
+    let queries = unsafe { context.device.create_query_pool(&query_info, None) }.unwrap();
+    let measure = |record: &dyn Fn(&TokenCommands<'_>)| {
+        let mut device_ms = [0.0; 6];
+        let mut wall_ms = [0.0; 6];
+        for (device_ms, wall_ms) in device_ms.iter_mut().zip(&mut wall_ms) {
+            let start = std::time::Instant::now();
+            let commands = TokenCommands::begin(context).unwrap();
+            unsafe {
+                context
+                    .device
+                    .cmd_reset_query_pool(commands.command, queries, 0, 2);
+                context.device.cmd_write_timestamp(
+                    commands.command,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    queries,
+                    0,
+                );
+            }
+            record(&commands);
+            unsafe {
+                context.device.cmd_write_timestamp(
+                    commands.command,
+                    vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                    queries,
+                    1,
+                );
+            }
+            commands.submit_and_wait().unwrap();
+            *wall_ms = start.elapsed().as_secs_f64() * 1000.0;
+            let mut ticks = [0_u64; 2];
+            unsafe {
+                context
+                    .device
+                    .get_query_pool_results(
+                        queries,
+                        0,
+                        2,
+                        &mut ticks,
+                        vk::QueryResultFlags::TYPE_64,
+                    )
+                    .unwrap();
+            }
+            *device_ms = (ticks[1].wrapping_sub(ticks[0]) & mask) as f64
+                * f64::from(context.limits.timestamp_period)
+                / 1e6;
+        }
+        device_ms[1..].sort_by(f64::total_cmp);
+        wall_ms[1..].sort_by(f64::total_cmp);
+        (device_ms[3], wall_ms[3])
+    };
+    let rows = 256;
+    let format = GpuWeightFormat::Q8_0.with_mode(GpuMatmulMode::WeightOnly);
+    for (n_in, n_out) in [(2048, 16384), (8192, 2048), (5376, 28672), (14336, 5376)] {
+        let weight = synthetic_weight(GpuWeightFormat::Q8_0, n_in, n_out);
+        let mut runtime = BatchedLinearRuntime::new(context, rows, n_in, n_out, 3).unwrap();
+        let (key, _) = runtime
+            .ensure_weight(&weight, format, n_in, n_out, None)
+            .unwrap();
+        let bindings = runtime.weights[&key].1;
+        let input: Vec<_> = (0..rows * n_in)
+            .map(|i| ((i * 11 % 257) as f32 - 128.0) / 64.0)
+            .collect();
+        runtime.write_input(&input).unwrap();
+        for tiled in [false, true] {
+            if tiled {
+                runtime.enable_tiled_q8_0_weight_only();
+                if !runtime.ops.tiled_q8_0_weight_only {
+                    break;
+                }
+            }
+            let (device_ms, wall_ms) = measure(&|commands| {
+                runtime
+                    .record_projection(
+                        commands,
+                        bindings,
+                        format,
+                        runtime.layout.input,
+                        runtime.layout.output,
+                        rows,
+                        n_in,
+                        n_out,
+                    )
+                    .unwrap();
+            });
+            println!(
+                "q8_0 {n_in}x{n_out} rows={rows} tiled={tiled} device={device_ms:.3}ms wall={wall_ms:.3}ms"
+            );
+        }
+    }
+    for (tokens, heads, head_dim) in [(1797, 32, 64), (4059, 56, 128)] {
+        let width = heads * head_dim;
+        let elements = tokens * width;
+        let runtime = AttentionRuntime::new(context, (elements, elements)).unwrap();
+        let input: Vec<_> = (0..elements)
+            .map(|i| ((i * 13 % 257) as f32 - 128.0) / 64.0)
+            .collect();
+        for region in [runtime.q, runtime.k, runtime.v] {
+            runtime.ops.write_f32(region, &input).unwrap();
+        }
+        let spec = AttentionSpec {
+            query_tokens: tokens,
+            key_tokens: tokens,
+            query_heads: heads,
+            key_value_heads: heads,
+            head_dim,
+            causal: false,
+            scale: (head_dim as f32).sqrt().recip(),
+        };
+        let (device_ms, wall_ms) = measure(&|commands| {
+            runtime
+                .ops
+                .record_online_attention(
+                    commands,
+                    runtime.q,
+                    runtime.k,
+                    runtime.v,
+                    runtime.output,
+                    spec,
+                    0,
+                    0,
+                    width,
+                    false,
+                    false,
+                )
+                .unwrap();
+        });
+        println!("attention tokens={tokens} heads={heads} head_dim={head_dim} device={device_ms:.3}ms wall={wall_ms:.3}ms");
+    }
+    unsafe { context.device.destroy_query_pool(queries, None) };
+}
+
 /// Compare the same resident expert matrices with the ordinary, packed
 /// and grouped recorders. Timing is diagnostic, never a correctness gate.
 #[test]
@@ -315,7 +700,7 @@ fn packed_expert_projection_timings() {
                     ("packed", true, false),
                     ("grouped", true, true),
                 ] {
-                    if rows == 1 && (paired || (packed && format == GpuWeightFormat::Q6_K)) {
+                    if rows == 1 && paired {
                         continue;
                     }
                     ops.paired_k = packed;

@@ -163,7 +163,7 @@ HTTP 向 `/v1/audio/transcriptions` 上传同一 WAV 和 `prompt=abc`。
 
 ## 30B 端到端（2027-01-01）
 
-在 aarch64 / GB10（121 GiB，20 核）上按 [`README.md`](README.md) 的流程实跑
+在 aarch64 / NVIDIA 共享内存机器（121 GiB，20 核）上按 [`README.md`](README.md) 的流程实跑
 **不改源码**。
 
 ### 完整 63 GB 转换

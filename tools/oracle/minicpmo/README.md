@@ -1,8 +1,73 @@
-# MiniCPM-o 4.5 fixtures
+# MiniCPM-o 4.5 / 5.5 fixtures
 
-Measured 2026-12-26–27 and rechecked 2026-12-29 on Apple M3 Max, macOS 27.3 arm64. Revision-specific results are in [validation](validation.md) and [entry points](entrypoints.md).
+Measured 2026-12-26–27 and rechecked 2026-12-29 for 4.5, and 2027-01-01 for 5.5, on Apple M3 Max, macOS 27.3 arm64. Revision-specific results are in [validation](validation.md); the 4.5 entry-point measurements are in [entry points](entrypoints.md).
 
 Reproduction uses the same quantized language weights and the same F16 projectors on both sides. Keep the Python/C++ references outside the runtime. See [validation](validation.md) for acceptance criteria, raw measurements and limits, and the [usage guide](../../../docs/develop/MINICPMO.md) for the CLI and HTTP.
+
+## MiniCPM-o 5.5
+
+5.5 is the `qwen35moe` + `minicpmo5` + `causal_hift` model. The two source repositories are [OpenBMB/MiniCPM-o-5_5](https://www.modelscope.cn/models/OpenBMB/MiniCPM-o-5_5) and [OpenBMB/MiniCPM-o-5_5-GGUF](https://www.modelscope.cn/models/OpenBMB/MiniCPM-o-5_5-GGUF). The validated language file is Q4_K_M at revision `71d5672675cf656431ee4866001a28cf3b3e605d`; the source files and GGUF hashes are in [pins.json](pins.json) under the `5_5/` prefix. Q8_0, F16 and BF16 were not downloaded or verified. There is no `reference.gguf`: 5.5 does not support acoustic cloning, and `--ref-audio` in duplex is language context only.
+
+```sh
+M=models/MiniCPM-o-5_5-GGUF
+modelscope download --model OpenBMB/MiniCPM-o-5_5-GGUF \
+  MiniCPM-o-5_5-Q4_K_M.gguf \
+  vision/MiniCPM-o-5_5-vision-F16.gguf \
+  audio/MiniCPM-o-5_5-audio-F16.gguf \
+  tts/MiniCPM-o-5_5-tts-F16.gguf \
+  token2wav-gguf/encoder.gguf token2wav-gguf/flow_extra.gguf \
+  token2wav-gguf/flow_matching.gguf token2wav-gguf/prompt_cache.gguf \
+  token2wav-gguf/causal_hift.gguf --local_dir "$M"
+export MINICPMO_LLM="$M/MiniCPM-o-5_5-Q4_K_M.gguf"
+export MINICPMO_VISION="$M/vision/MiniCPM-o-5_5-vision-F16.gguf"
+export MINICPMO_AUDIO="$M/audio/MiniCPM-o-5_5-audio-F16.gguf"
+export MINICPMO_TTS="$M/tts/MiniCPM-o-5_5-tts-F16.gguf"
+export MINICPMO_TOKEN2WAV="$M/token2wav-gguf"
+```
+
+The fixed language/vision/audio Oracle is OpenBMB/llama.cpp-omni at commit `de250a94fbeb31711891e702b12963002bf676a7`. The 5.5 tests check the exact 26-token prompt and greedy IDs, then compare the 8×8×2048 vision projection and the 32×2048 audio projection using the pinned feature dumps. The offline audio path follows the official 1.0 s (50-frame) chunked-attention contract and is not claimed to be value-identical to llama.cpp-omni's full-attention audio path. Streaming microphone attention follows the official streaming path.
+
+For the Q4_K_M performance comparison, use 8 threads, context 512, F16 KV and the same 26-token prompt with 14 generated tokens. `RMI_COMPUTE_TRACE=1` reports `backend=Vulkan`, `device_upload_fallbacks=0`, and the static upload counters; on Apple unified memory the language-only path imports the read-only GGUF pages and reports 464 uploads / 96,784,960 bytes (warm-up session initialization about 0.44 s). `RMI_SCALAR=1` forces the scalar reference path for comparison, and `RMI_VULKAN_KQUANT_COOPERATIVE_DIRECT=0` selects the staged Q4_K cooperative kernel. The measured CPU/Auto/Vulkan and llama.cpp CPU/Metal results are in [validation](validation.md#same-load-cpu-vulkan-and-reference-comparison) and [performance.json](performance.json).
+
+```sh
+export MINICPMO_IMAGE=/tmp/o55-red.png
+export MINICPMO_VISION_ORACLE=/tmp/o55-vision-oracle.bin
+export MINICPMO_WAV=/tmp/o55-question16-32.wav
+export MINICPMO_AUDIO_F32=/tmp/o55-audio-py32.f32
+cargo test --locked --profile release-fast --lib \
+  minicpmo::runtime55::tests::prompt_and_greedy_match_official_v55 \
+  -- --ignored --nocapture
+cargo test --locked --profile release-fast --lib \
+  minicpmo::runtime55::tests::vision_frame_matches_oracle_v55 \
+  -- --ignored --nocapture
+cargo test --locked --profile release-fast --lib \
+  minicpmo::audio::tests::audio_projection_matches_oracle_v55 \
+  -- --ignored --nocapture
+```
+
+Use the 3.2 s `o55-question16-32.wav` fixture for the 32-row audio oracle. A 3.12 s file produces 31 pooled rows and fails the shape assertion even when the projection is correct.
+
+For the CLI matrix, build the existing binaries with Vulkan enabled and run the same commands under `cpu`, `auto`, and `vulkan`:
+
+```sh
+cargo build --locked --profile release-fast --features vulkan \
+  --bin rust-model-inference --bin rust-model-server
+CLI=target/release-fast/rust-model-inference
+"$CLI" --model "$MINICPMO_LLM" --threads 8 --max-context 512 \
+  --compute cpu --prompt '写出前五个质数。' --temp 0 --max-tokens 32
+"$CLI" --model "$MINICPMO_LLM" --mmproj "$MINICPMO_VISION" \
+  --threads 8 --max-context 512 --compute cpu --image /tmp/o55-red.png \
+  --prompt 'What color is this image? Answer with one word.' --temp 0 --max-tokens 8
+"$CLI" --model "$MINICPMO_LLM" --mmproj "$MINICPMO_VISION" \
+  --audio-mmproj "$MINICPMO_AUDIO" --threads 8 --max-context 512 \
+  --compute cpu --audio "$MINICPMO_WAV" --prompt '逐字转录。' --temp 0 --max-tokens 32
+"$CLI" --model "$MINICPMO_LLM" --tts-model "$MINICPMO_TTS" \
+  --tts-mmproj "$MINICPMO_TOKEN2WAV" --threads 8 --compute cpu --tts \
+  --prompt 'The little red train arrived at the station.' --temp 0 --seed 17 \
+  --max-tokens 96 --out /tmp/o55-tts.wav
+```
+
+The duplex path uses `--audio-mmproj`, `--tts-model`, `--tts-mmproj` and (for a camera frame) `--mmproj`; the 5.5 T2W streaming boundary follows llama.cpp-omni O5 (first-block force-flush 10, otherwise 28; no 3×4218 silence prefix, `short_turn_pad` or seam notch), which differs from the default HF `cap_duplex.py` policy. See [the 5.5 validation section](validation.md#minicpm-o-55) for the measured matrix, CPU/Auto/Vulkan timings, HTTP/WebSocket smoke results and the lossy-path limits. The 4.5 instructions below remain the reference for 4.5 components, voice cloning and the 4.5 entry-point measurements.
 
 ## Components
 
