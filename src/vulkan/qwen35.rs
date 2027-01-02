@@ -2456,7 +2456,8 @@ impl Qwen35VulkanSession {
         // submission; the wait between two submissions drains the pipeline,
         // and a hybrid model records about twenty-two dispatches per layer.
         //
-        // Measured 2027-01-02 on an NVIDIA GB10 (aarch64, integrated GPU): a
+        // Measured 2027-01-02 on an NVIDIA shared-memory machine (aarch64,
+        // integrated GPU): a
         // MiniCPM-o 5.5 decode token records 22 dispatches per layer, and the
         // 16-dispatch limit split every token into 41 submissions. With the
         // long limit the same run submits 159 times for 48 tokens, the

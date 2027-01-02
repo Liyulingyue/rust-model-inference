@@ -200,11 +200,11 @@ with urlopen(req) as reply:
 
 Apple M3 Max 之外，设备路径在**两处**与上文不同，这两处都按设备判定，不按操作系统判定。
 
-**一、命令缓冲的分段长度。** Qwen3.5 的解码每个 token 记录约 880 个 dispatch（40 层，每层约 22 个）。16-dispatch 的分段上限（为了绕开 Meteor Lake 驱动丢掉长命令缓冲尾巴的历史问题）会把一个 token 切成 41 次提交，每次提交之间都有一次 fence 等待，流水线被反复排空。在 NVIDIA GB10（aarch64 集成 GPU、统一内存）上实测：同一段 88-token 生成，16 段上限 0.1052 s/token（9.5 tok/s），512 段上限 0.0822–0.0866 s/token（11.5–12.2 tok/s），**两次输出逐位相同**；提交次数从 999 降到 159（48 token）。因此长缓冲上限现在对驱动能吃下长缓冲的设备生效（Apple M\* 与 NVIDIA），其余设备保持 16。
+**一、命令缓冲的分段长度。** Qwen3.5 的解码每个 token 记录约 880 个 dispatch（40 层，每层约 22 个）。16-dispatch 的分段上限（为了绕开 Meteor Lake 驱动丢掉长命令缓冲尾巴的历史问题）会把一个 token 切成 41 次提交，每次提交之间都有一次 fence 等待，流水线被反复排空。在 NVIDIA 共享内存机器（aarch64 集成 GPU、统一内存）上实测：同一段 88-token 生成，16 段上限 0.1052 s/token（9.5 tok/s），512 段上限 0.0822–0.0866 s/token（11.5–12.2 tok/s），**两次输出逐位相同**；提交次数从 999 降到 159（48 token）。因此长缓冲上限现在对驱动能吃下长缓冲的设备生效（Apple M\* 与 NVIDIA），其余设备保持 16。
 
 **二、权重页导入。** Apple 统一内存上符合条件只读 GGUF 页直接导入 Vulkan（`static_upload_bytes` 20.87 GB → 96.78 MB，warm-up session init 约 14.7 s → 0.44 s）。NVIDIA 驱动虽然暴露 `VK_EXT_external_memory_host`，但导入这些页会失败并报 `Out of GPU memory`，所以该路径仍然只对 Apple 生效；这台机器上保留上传，代价是启动到首个 token 约 5.4 s（CPU 约 1.5 s）。
 
-完整数字见 [5.5 验证记录](../../tools/oracle/minicpmo/validation.md#re-run-on-an-nvidia-aarch64-host-2027-01-02)与 [performance.json](../../tools/oracle/minicpmo/performance.json)。
+完整数字见 [5.5 验证记录](../../tools/oracle/minicpmo/validation.md#re-run-on-an-nvidia-shared-memory-machine-2027-01-02)与 [performance.json](../../tools/oracle/minicpmo/performance.json)。
 
 ### 在 GPU 上跑 Live
 

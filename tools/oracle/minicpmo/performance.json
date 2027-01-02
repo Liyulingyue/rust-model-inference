@@ -1009,7 +1009,7 @@
   },
   "minicpmo_5_5_nvidia": {
     "date": "2027-01-02",
-    "host": "NVIDIA GB10 (aarch64, integrated GPU, unified memory)",
+    "host": "NVIDIA shared-memory machine (aarch64, integrated GPU, unified memory)",
     "os": "driver 580.173.02",
     "threads": 8,
     "context": 1024,

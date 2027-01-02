@@ -8809,7 +8809,7 @@ HOST_VISIBLE**。
 **状态**：⚠️ 未做。命令缓冲的分段长度已按设备放开（见下），**每层那 22 个 dispatch
 后面跟着的 22 条屏障**还没有动。
 
-**现象**（NVIDIA GB10，aarch64 集成 GPU、统一内存、驱动 580.173.02；MiniCPM-o 5.5
+**现象**（NVIDIA 共享内存机器，aarch64 集成 GPU、统一内存、驱动 580.173.02；MiniCPM-o 5.5
 Q4_K_M；`RMI_QWEN35_LAYER_TRACE=1`）：
 
 * 40 层里 10 层是全注意力、30 层是 SSM（`full_attention_interval=4`）；
@@ -8891,7 +8891,7 @@ Q4_K_M；`RMI_QWEN35_LAYER_TRACE=1`）：
 （`compute_barrier` / `compute_barrier_range` / `record_linear_dispatch_deferred` /
 `dense_defer_group_barrier`）、`src/vulkan/ops/bandwidth.rs`（四个新探针）、
 TODO-151（tensor core 的账）、
-[5.5 验证记录](../../tools/oracle/minicpmo/validation.md#re-run-on-an-nvidia-aarch64-host-2027-01-02)。
+[5.5 验证记录](../../tools/oracle/minicpmo/validation.md#re-run-on-an-nvidia-shared-memory-machine-2027-01-02)。
 
 ## 归档：已完成适配的模型
 

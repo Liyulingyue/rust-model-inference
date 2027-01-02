@@ -87,13 +87,14 @@ Rust CPU is now 2.46x faster than llama.cpp CPU at prefill and 1.57x faster at d
 
 A 320-token context test with 12 seconds of frame-bearing input completed successfully after exercising the 5.5 history eviction/replay path. A 256-token context fails at session setup because the duplex prefix reserves 256 tokens for units; this is an explicit capacity error, not a fallback.
 
-### Re-run on an NVIDIA aarch64 host (2027-01-02)
+### Re-run on an NVIDIA shared-memory machine (2027-01-02)
 
 The 5.5 numbers above were taken on an Apple M3 Max (MoltenVK). This section
-records a re-run on an NVIDIA GB10 (aarch64, integrated GPU, unified memory,
-driver 580.173.02) with the same Q4_K_M weights, because the device path
-behaves differently there: there is no `VK_EXT_external_memory_host` import
-to lean on, and the command buffer is split differently.
+records a re-run on an NVIDIA shared-memory machine (aarch64, integrated GPU,
+unified memory, driver 580.173.02) with the same Q4_K_M weights, because the
+device path behaves differently there: there is no
+`VK_EXT_external_memory_host` import to lean on, and the command buffer is
+split differently.
 
 Weights: ModelScope `OpenBMB/MiniCPM-o-5_5-GGUF` at revision
 `71d5672675cf656431ee4866001a28cf3b3e605d`; the language file is
