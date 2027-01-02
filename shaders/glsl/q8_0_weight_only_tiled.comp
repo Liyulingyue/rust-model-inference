@@ -1,0 +1,88 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+
+// GGUF Q8_0 in its original layout, with F32 activations.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer Arena { uint data[]; } arena;
+layout(std430, binding = 1) readonly buffer W0 { uint data[]; } w0;
+layout(std430, binding = 2) readonly buffer W1 { uint data[]; } w1;
+layout(std430, binding = 3) readonly buffer W2 { uint data[]; } w2;
+layout(push_constant) uniform PC {
+    uint input_word; uint block_bytes; uint n_in; uint blocks_per_row;
+    uint output0_word; uint rows0; uint stride0;
+    uint output1_word; uint rows1; uint stride1;
+    uint output2_word; uint rows2; uint stride2;
+    uint group_count; uint unused; uint input_stride;
+    uint reserved[5]; uint token_rows;
+} pc;
+
+const uint TOKENS = 16u;
+const uint COLS = 32u;
+const uint BLOCK = 32u;
+shared float input_stage[TOKENS * BLOCK];
+shared float weight_stage[BLOCK * COLS];
+
+uint weight_word(uint slot, uint word) {
+    if (slot == 0u) return w0.data[word];
+    if (slot == 1u) return w1.data[word];
+    return w2.data[word];
+}
+
+float decode_weight(uint slot, uint column, uint block, uint k) {
+    uint base = (column * pc.blocks_per_row + block) * 34u;
+    uint offset = base + 2u + k;
+    float scale = unpackHalf2x16(weight_word(slot, base / 4u))[(base % 4u) / 2u];
+    uint packed = weight_word(slot, offset / 4u);
+    uint octet = bitfieldExtract(packed, int(offset % 4u) * 8, 8);
+    int code = bitfieldExtract(int(octet), 0, 8);
+    return scale * float(code);
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint slot = gl_WorkGroupID.z % pc.group_count;
+    uint token_base = (gl_WorkGroupID.z / pc.group_count) * TOKENS;
+    uint column_base = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x) * COLS;
+    uint rows = slot == 0u ? pc.rows0 : (slot == 1u ? pc.rows1 : pc.rows2);
+    if (column_base >= rows) return;
+    uint output_word = slot == 0u ? pc.output0_word : (slot == 1u ? pc.output1_word : pc.output2_word);
+    uint stride = slot == 0u ? pc.stride0 : (slot == 1u ? pc.stride1 : pc.stride2);
+    uint column_pair = (lane % 16u) * 2u;
+    uint first_token = (lane / 16u) * 4u;
+    vec2 acc[4] = vec2[4](vec2(0.0), vec2(0.0), vec2(0.0), vec2(0.0));
+
+    for (uint block = 0u; block < pc.blocks_per_row; block++) {
+        for (uint i = lane; i < TOKENS * BLOCK; i += 64u) {
+            uint token = token_base + i / BLOCK;
+            input_stage[i] = token < pc.token_rows
+                ? uintBitsToFloat(arena.data[pc.input_word + token * pc.input_stride + block * BLOCK + i % BLOCK])
+                : 0.0;
+        }
+        // Adjacent load lanes read adjacent Q8 codes in the same GGUF row.
+        for (uint i = lane; i < COLS * BLOCK; i += 64u) {
+            uint column = column_base + i / BLOCK;
+            uint k = i % BLOCK;
+            weight_stage[k * COLS + i / BLOCK] =
+                column < rows ? decode_weight(slot, column, block, k) : 0.0;
+        }
+        barrier();
+        [[unroll]] for (uint k = 0u; k < BLOCK; k++) {
+            uint index = k * COLS + column_pair;
+            vec2 weights = vec2(weight_stage[index], weight_stage[index + 1u]);
+            [[unroll]] for (uint t = 0u; t < 4u; t++) {
+                float x = input_stage[(first_token + t) * BLOCK + k];
+                acc[t] = fma(weights, vec2(x), acc[t]);
+            }
+        }
+        barrier();
+    }
+    for (uint t = 0u; t < 4u; t++) {
+        uint token = token_base + first_token + t;
+        uint column = column_base + column_pair;
+        if (token < pc.token_rows && column < rows) {
+            uint dst = output_word + token * stride + column;
+            arena.data[dst] = floatBitsToUint(acc[t].x);
+            if (column + 1u < rows) arena.data[dst + 1u] = floatBitsToUint(acc[t].y);
+        }
+    }
+}

@@ -214,7 +214,7 @@ pub(super) fn encode_mp4(video: &Video) -> Result<Vec<u8>, String> {
     read_mp4(&path)
 }
 
-fn read_mp4(path: &Path) -> Result<Vec<u8>, String> {
+pub(super) fn read_mp4(path: &Path) -> Result<Vec<u8>, String> {
     if std::fs::metadata(path).map_err(|e| e.to_string())?.len() > 128 * 1024 * 1024 {
         return Err("encoded video exceeds 128 MiB".into());
     }
