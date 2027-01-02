@@ -6,8 +6,9 @@
 # named outright, plus three `unittest discover` directories). The other
 # **81** were never run, and they are not all green.
 #
-# Re-measured 2027-01-01: `tools/` holds **135** test files and this script
-# covers **135** of them. The two Search-ASR tests
+# Re-measured 2027-01-02 (D3.1 Nano follow-up and Majorana 1): `tools/` holds **136** test files and this script
+# covers **136** of them. The D3 Nano converter/oracle tests, the D3.1 Nano
+# oracle tests, the two Search-ASR tests
 # (`tools/converter/search_asr/test_convert_search_asr.py`,
 # `tools/oracle/search_asr/test_compare_trace.py`) and the two Majorana 1
 # converter tests (`tools/converter/majorana_1/test_convert.py`,
@@ -76,6 +77,7 @@ tools/converter/breeze/test_convert_breeze.py
 tools/converter/breeze/test_convert_breeze_plain.py
 tools/converter/clm/test_convert_clm.py
 tools/converter/confucius4_t3po/test_convert.py
+tools/converter/d3_nano/test_convert.py
 tools/converter/d3_turbo/test_convert.py
 tools/converter/dots/test_convert_dots_tts.py
 tools/converter/dots_scribe/test_convert_dots_scribe.py

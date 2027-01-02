@@ -2,7 +2,9 @@
 
 Status is **Experimental**. BF16 has real-weight CPU evidence. Q4_K mixed has
 real-weight CPU, HTTP, SSE, Auto, and strict Vulkan evidence. F32, F16, Q8_0,
-and IQ4_NL remain conversion-only rows until they receive the same matrix.
+and IQ4_NL have a converter path and a runtime path but no real-weight export
+yet: the support is there, the evidence is not. The ladder below says what
+each of those rows would still have to show and what it would cost.
 
 ## Fixed inputs
 
@@ -38,11 +40,11 @@ for `The capital of France is`.
 | Weight format | CPU CLI / HTTP | Auto | Strict Vulkan | Alignment | Status |
 | --- | --- | --- | --- | --- | --- |
 | BF16 | passed | untested | untested | 6/6 CPU | six-step CPU logits, greedy IDs, tokenizer fixtures, and CPU CLI/HTTP/SSE |
-| F32 | pending | pending | pending | pending | converter path present, real export not captured |
-| F16 | pending | pending | pending | pending | converter path present, real export not captured |
-| Q8_0 | pending | pending | pending | pending | converter path present, real export not captured |
+| F32 | pending | pending | pending | pending | converter and runtime path present; the 104 GB export buys no new separation (see the ladder below) |
+| F16 | pending | pending | pending | pending | converter and runtime path present; the 52 GB export is the cheap near-zero-noise row |
+| Q8_0 | pending | pending | pending | pending | converter and runtime path present; would add the Q8_0 activation path on the 128 expert banks |
 | Q4_K mixed | passed | passed | passed | 3/6 each CPU and Vulkan | 17.6 GiB export, Q8_0 fallback for 1,152-wide expert down rows |
-| IQ4_NL | pending | pending | pending | pending | converter path present, real export not captured |
+| IQ4_NL | pending | pending | pending | pending | converter and runtime path present; 32-value blocks divide the 1,152-wide expert rows, so the export stays single-type |
 
 The existing Inkling 2 device path offloads the output projection. Attention,
 short convolution, loop controllers, routing, and expert layers execute on the
@@ -51,6 +53,45 @@ checks with five and nine recorded output-projection submissions. Auto with a
 missing ICD fell back to CPU and passed the same checks. We compared BF16 on
 CPU and Q4_K on CPU and Vulkan against the pinned reference.
 Strict Vulkan with the ICD hidden rejected startup with a nonzero exit.
+
+Two empty cells are worth writing down. The JEV surface is the shared decision
+engine rather than a model feature: it renders the model's own chat template
+and reads the label probabilities, so Majorana 1 would take the same path as
+the legacy Inkling 2 files, with the same model-agnostic fixture in
+`tools/oracle/inkling2/check_interfaces.py`. It is untested here, not
+unimplemented, and one CLI call plus one HTTP call would close it. The BF16
+row has no Auto or strict Vulkan cell either: the device path offloads the
+output projection only, and the Q4_K row already shows what that path costs
+-- its Vulkan and CPU columns are identical (3/6 steps within tolerance, max
+relative L2 0.032178 on both), so the device output projection adds nothing
+to the residual.
+
+### The weight-format ladder
+
+The four pending rows are missing evidence, not support: the converter takes
+`--outtype f32`, `f16`, `bf16`, and `q8_0` directly, `q4_k` and `iq4_nl`
+through the pinned quantizer, and the runtime loads F32, F16, BF16, Q8_0,
+IQ4_NL, and Q4_K weights through the shared kernels. `check_export` reads
+the GGML type of every tensor it expects, so an export that lands in the
+wrong format is caught by the converter itself.
+
+What each pending row would still have to show differs, and the price differs
+with it. The weight quantization noise and the observed residual sit in
+different places: BF16 rounds every weight to eight significant bits, which
+is about 0.11% in relative L2, while the BF16 replay's worst step is 1.967%
+-- roughly eighteen times the weight noise. The residual of that row is
+therefore arithmetic, not weight storage: removing the weight rounding
+entirely would move the worst step by well under a tenth of a percentage
+point and would not change any step's verdict against the 2% gate. An F32
+export costs 104 GB of GGUF on top of the 52 GB materialized checkpoint for
+that, so it stays conversion-only; F16 is the near-zero-noise row at the
+same 52 GB as the BF16 export, with 0.024% of weight noise against a
+reference that reads the same rounded weights. Q8_0 rounds to eight bits
+with a per-32 F16 scale, so its weight noise is the same order as BF16's,
+and it would place one step between the 4-bit K-quant and the dense rows.
+IQ4_NL is the cheapest of the four to close: its 32-value blocks divide the
+1,152-wide expert rows exactly, so unlike the Q4_K export it needs no Q8_0
+fallback and stays a single-type file.
 
 ## Six-step replay
 

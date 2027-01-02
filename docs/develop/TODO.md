@@ -8247,8 +8247,8 @@ TODO-149 的事实十一查过：仓库里凡是 **decode（单行）路径**的
       事实十四、事实十六；`src/vulkan/ops.rs` 的 `q8_chunked_dispatch`
       （per-chunk 绑定的样板）与 `the_pairs_kernel_split_into_dispatches`。
 - [x] **同一个组里的两个投影能不能不插屏障、让它们的权重读重叠？**
-      **（2026-12-31 新开，当天量完：屏障是真的贵，但端到端赢在散布之内
-      —— 开关留着，默认关。）**
+      **（2026-12-31 新开，当天量完：屏障是真的贵，但端到端赢得很少
+      （+0.8% / +3.2%）—— 开关留着，默认关，用户可主动开。）**
       **问题**：decode 的 step 里，**设备等是 6.0 ms / 7.4 ms（81%）** ⇒
       **GPU 是瓶颈** ⇒ 而 GPU 的时间在**读冷权重** ⇒ ⇒ **能让两次读同时在飞里，
       就是直接对着瓶颈加并发**。
@@ -8279,7 +8279,7 @@ TODO-149 的事实十一查过：仓库里凡是 **decode（单行）路径**的
       `record_selected_weight_matmul_rows_inner`；`src/vulkan/dense.rs` 的
       `record_projection_group`。
 
-      #### 2026-12-31 实测：屏障本身 3.7～13.2 µs/次，端到端是平手
+      #### 2026-12-31 实测：屏障本身 3.7～13.2 µs/次，端到端赢，但很小
 
       **先量屏障本身**（`vulkan_barrier_forms_cost_per_dispatch`，RTX 3060 Ti，
       每个形状取最快的一遍）：
@@ -8318,8 +8318,13 @@ TODO-149 的事实十一查过：仓库里凡是 **decode（单行）路径**的
       ⇒ **为什么这么小**：每 token 只省 14 次屏障（0.23 ms/token 的设备等），
       而一次 decode 的设备等是 6 ms ⇒ **上限本来就只有 ~3%**。
 
-      ⇒ **结论：默认关**（`RMI_VULKAN_DENSE_DEFER_GROUP_BARRIER=1` 才开）——
-      与「共享量化」同一个处理：**量了，是平手**，比「还没量」硬。
+      ⇒ **结论：默认关**（`RMI_VULKAN_DENSE_DEFER_GROUP_BARRIER=1` 才开），用户可主动开：
+      **量了，赢，但很小**（每 token 只省 14 次屏障 ⇒ 上限本来就只有 ~3%）
+      ⇒ 不值得为它改默认路径。
+      **验证范围**：只在 Qwen3-0.6B（Q4_K_M / Q5_K_M，RTX 3060 Ti）上量过。
+      MiniCPM5-MoE 的设备路径（`src/models/minicpm5_moe/device.rs`）走的是同一个
+      `record_shared_input_projections` ⇒ 开着这个开关它同样会去掉投影之间的屏障，
+      **那条路径没量过**。
       **开关留着**，因为它是这条的复现方式，而且**代码里那条依赖关系是真的**：
       `record_shared_input_projections` 只在**下一个投影读同一份量化字节**时
       才去掉屏障 —— 一个不共享、要重新量化的投影会**覆盖上一个投影还在读的

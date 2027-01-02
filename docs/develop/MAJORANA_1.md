@@ -26,6 +26,11 @@ the 1,152-wide expert down projection in Q8_0 because a 256-value K block does
 not divide that row width. The Auto and strict Vulkan paths offload the output
 projection and leave the loop, attention, routing, and experts on the CPU.
 
+The converter also emits F32, F16, and Q8_0 directly, and the runtime loads
+every format the Inkling 2 backbone uses. Those exports have no real-weight
+replay yet, so they are supported but unmeasured; the oracle record explains
+which row is worth closing first and why the F32 export is not.
+
 Q4_K and IQ4_NL require a `llama-quantize` built from a Git checkout of
 llama.cpp at `e18d1b21505423004e48b85403e3c699407e97c1`. The converter verifies
 the pinned quantizer source files and the commit embedded in the binary instead
